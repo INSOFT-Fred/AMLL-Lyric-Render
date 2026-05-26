@@ -166,6 +166,30 @@
       console.error(msg);
     }
 
+    // ======== 阴影拦截器 ========
+    // AMLL 通过 Web Animations API 在活跃字符 span 上写入白色光晕 textShadow，
+    // 其优先级高于 CSS 继承的 text-shadow，导致浅色底上字符阴影消失。
+    // 此拦截器在 AMLL 的动画关键帧里追加黑色阴影，实现两者共存。
+    var __amllShadowParams = null; // { opacity, offsetX, offsetY, blur }
+    (function() {
+      var _orig = Element.prototype.animate;
+      Element.prototype.animate = function(keyframes, opts) {
+        if (__amllShadowParams && Array.isArray(keyframes)) {
+          var p = __amllShadowParams;
+          var dark = '0 0 1px rgba(0,0,0,' + p.opacity + '),'
+                   + p.offsetX + 'px ' + p.offsetY + 'px ' + p.blur + 'px rgba(0,0,0,' + p.opacity + ')';
+          keyframes = keyframes.map(function(f) {
+            // 仅修改包含白色光晕的帧（AMLL 的字符发光动画特征）
+            if (typeof f.textShadow === 'string' && f.textShadow.indexOf('rgba(255, 255, 255,') !== -1) {
+              return Object.assign({}, f, { textShadow: f.textShadow + ', ' + dark });
+            }
+            return f;
+          });
+        }
+        return _orig.call(this, keyframes, opts);
+      };
+    })();
+
     if (mode === "preview") {
       // ════════════════════════════════════════════════════
       //  预览模式 — AMLL LyricPlayer + letterbox 遮罩
@@ -298,16 +322,19 @@
           rules.push(strokeSelector + "{" + strokeRule + "}");
         }
 
-        // 阴影特效：用 filter:drop-shadow 代替 text-shadow，避免被 AMLL 的
-        // Web Animations API 在活跃字符 span 上设置的白色发光 text-shadow 覆盖。
-        // filter 施加于行容器的合成渲染结果，不受子元素动画影响。
+        // 阴影：CSS text-shadow 用于非激活文字（渲染在填充层之下，不影响文字内部颜色）；
+        // 激活字符的 text-shadow 被 AMLL Web Animation 覆盖，由顶部拦截器在动画关键帧
+        // 中追加黑色阴影，确保两者共存。
         if (settings.shadow && settings.shadow.enabled) {
           var sh = settings.shadow;
-          var coreFilter = "drop-shadow(0 0 1px rgba(0,0,0," + sh.opacity + "))";
-          var mainFilter = "drop-shadow(" + sh.offsetX + "px " + sh.offsetY + "px " + sh.blur + "px rgba(0,0,0," + sh.opacity + "))";
-          var shadowRule = "filter:" + coreFilter + " " + mainFilter + " !important";
+          __amllShadowParams = { opacity: sh.opacity, offsetX: sh.offsetX, offsetY: sh.offsetY, blur: sh.blur };
+          var coreShadow = "0 0 1px rgba(0,0,0," + sh.opacity + ")";
+          var mainShadow = sh.offsetX + "px " + sh.offsetY + "px " + sh.blur + "px rgba(0,0,0," + sh.opacity + ")";
+          var shadowRule = "text-shadow:" + coreShadow + "," + mainShadow + " !important";
           var shadowSelector = ".FmKaba_lyricLine,.FmKaba_lyricBgLine,.FmKaba_lyricDuetLine";
           rules.push(shadowSelector + "{" + shadowRule + "}");
+        } else {
+          __amllShadowParams = null;
         }
 
         styleEl.textContent = rules.join("\n");
@@ -366,7 +393,8 @@
         overrides.push(allTextSel + "{-webkit-text-stroke:" + strokeWidth + "px " + strokeColor + " !important}");
       }
       if (shadowEnabled) {
-        overrides.push(allTextSel + "{filter:drop-shadow(0 0 1px rgba(0,0,0," + shadowOpacity + ")) drop-shadow(" + shadowOffsetX + "px " + shadowOffsetY + "px " + shadowBlur + "px rgba(0,0,0," + shadowOpacity + ")) !important}");
+        __amllShadowParams = { opacity: shadowOpacity, offsetX: shadowOffsetX, offsetY: shadowOffsetY, blur: shadowBlur };
+        overrides.push(allTextSel + "{text-shadow:0 0 1px rgba(0,0,0," + shadowOpacity + ")," + shadowOffsetX + "px " + shadowOffsetY + "px " + shadowBlur + "px rgba(0,0,0," + shadowOpacity + ") !important}");
       }
 
       if (overrides.length) {
