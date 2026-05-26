@@ -1,4 +1,4 @@
-const { spawn } = require('child_process');
+const { spawn, execSync } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 
@@ -93,12 +93,19 @@ function startRender(params, eventSender) {
 
 function cancelRender() {
   if (renderProcess && !renderProcess.killed) {
-    renderProcess.kill('SIGTERM');
-    setTimeout(() => {
-      if (renderProcess && !renderProcess.killed) {
-        renderProcess.kill('SIGKILL');
-      }
-    }, 5000);
+    // Windows: taskkill /F /T 可杀死整棵进程树（Orchestrator + 所有 Worker + 服务器）
+    if (process.platform === 'win32') {
+      try {
+        execSync(`taskkill /F /T /PID ${renderProcess.pid}`, { stdio: 'ignore' });
+      } catch (_) { /* ignore */ }
+    } else {
+      renderProcess.kill('SIGTERM');
+      setTimeout(() => {
+        if (renderProcess && !renderProcess.killed) {
+          renderProcess.kill('SIGKILL');
+        }
+      }, 5000);
+    }
 
     // Clean up frames cache
     const frameDir = path.join(__dirname, '..', 'frames_cache');
