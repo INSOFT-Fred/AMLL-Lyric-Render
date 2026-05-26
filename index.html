@@ -465,6 +465,18 @@
                 player.update(16);
                 resizeMask();
               };
+              // 分段渲染预热：强制弹簧跳到指定时刻的稳定位置，
+              // 消除新 Worker 冷启动时的滑动动画。
+              window.__amllWarmup = async function(timeMs) {
+                player.setCurrentTime(timeMs, true);
+                // calcLayout(sync=false, force=true) 对所有行的 posY/bgSlideY
+                // 调用 setPosition()，令弹簧瞬间跳到目标位置（零速度、零加速度）
+                await player.calcLayout(false, true);
+                // 再跑 60 次 update 收敛缩放/透明度等其余弹簧
+                for (var i = 0; i < 60; i++) player.update(16);
+                resizeMask();
+                return new Promise(function(r) { requestAnimationFrame(r); });
+              };
               window.__amllReady = true;
               readySignaled = true;
             }

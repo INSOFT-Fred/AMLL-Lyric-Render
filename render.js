@@ -411,7 +411,15 @@ async function runWorker() {
     // ── 4. 暂停 auto-play ──
     await page.evaluate(() => window.__amllPauseAutoPlay());
 
-    // ── 5. 逐帧渲染（本段范围） ──
+    // ── 5. 预热弹簧：强制跳到本段起始帧的稳定位置 ──
+    // 新 Worker 的 AMLL 弹簧从 auto-play 的冷启动位置出发，若直接渲染第一帧，
+    // 弹簧未收敛会导致段头出现"从头快速滑到当前位置"的动画伪影。
+    // __amllWarmup 通过 calcLayout(force=true) + 60×update(16) 消除此问题。
+    const firstFrameTime = lyricStartTime + SEG_START_FRAME * MS_PER_FRAME;
+    console.log(`[render] ${ts()} 预热弹簧 → ${firstFrameTime.toFixed(0)} ms...`);
+    await page.evaluate((t) => window.__amllWarmup(t), firstFrameTime);
+
+    // ── 6. 逐帧渲染（本段范围） ──
     const endFrame = SEG_START_FRAME + SEG_FRAME_COUNT - 1;
     console.log(
       `[render] ${ts()} 开始逐帧 ` +
