@@ -298,13 +298,14 @@
           rules.push(strokeSelector + "{" + strokeRule + "}");
         }
 
-        // 阴影特效（默认黑色半透明，双层：紧贴核心 + 扩散阴影）
+        // 阴影特效：用 filter:drop-shadow 代替 text-shadow，避免被 AMLL 的
+        // Web Animations API 在活跃字符 span 上设置的白色发光 text-shadow 覆盖。
+        // filter 施加于行容器的合成渲染结果，不受子元素动画影响。
         if (settings.shadow && settings.shadow.enabled) {
           var sh = settings.shadow;
-          // 核心阴影紧贴文字，保证白底上文字依然可辨
-          var coreShadow = "0 0 1px rgba(0,0,0," + sh.opacity + ")";
-          var mainShadow = sh.offsetX + "px " + sh.offsetY + "px " + sh.blur + "px rgba(0,0,0," + sh.opacity + ")";
-          var shadowRule = "text-shadow:" + coreShadow + "," + mainShadow + " !important";
+          var coreFilter = "drop-shadow(0 0 1px rgba(0,0,0," + sh.opacity + "))";
+          var mainFilter = "drop-shadow(" + sh.offsetX + "px " + sh.offsetY + "px " + sh.blur + "px rgba(0,0,0," + sh.opacity + "))";
+          var shadowRule = "filter:" + coreFilter + " " + mainFilter + " !important";
           var shadowSelector = ".FmKaba_lyricLine,.FmKaba_lyricBgLine,.FmKaba_lyricDuetLine";
           rules.push(shadowSelector + "{" + shadowRule + "}");
         }
@@ -365,7 +366,7 @@
         overrides.push(allTextSel + "{-webkit-text-stroke:" + strokeWidth + "px " + strokeColor + " !important}");
       }
       if (shadowEnabled) {
-        overrides.push(allTextSel + "{text-shadow:0 0 1px rgba(0,0,0," + shadowOpacity + ")," + shadowOffsetX + "px " + shadowOffsetY + "px " + shadowBlur + "px rgba(0,0,0," + shadowOpacity + ") !important}");
+        overrides.push(allTextSel + "{filter:drop-shadow(0 0 1px rgba(0,0,0," + shadowOpacity + ")) drop-shadow(" + shadowOffsetX + "px " + shadowOffsetY + "px " + shadowBlur + "px rgba(0,0,0," + shadowOpacity + ")) !important}");
       }
 
       if (overrides.length) {
