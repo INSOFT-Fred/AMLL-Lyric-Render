@@ -1,0 +1,454 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AMLL Lyric Render</title>
+
+  <link rel="stylesheet" href="/node_modules/@applemusic-like-lyrics/core/dist/style.css" />
+
+  <style>
+    /* ---------- 字体声明 ---------- */
+    @font-face {
+      font-family: "AMLL-Orig";
+      src: url("/assets/orig-font.otf") format("opentype");
+      font-weight: normal;
+      font-style: normal;
+    }
+    @font-face {
+      font-family: "AMLL-Trans";
+      src: url("/assets/trans-font.ttf") format("truetype");
+      font-weight: normal;
+      font-style: normal;
+    }
+
+    /* ---------- 全局 ---------- */
+    html, body {
+      margin: 0; padding: 0;
+      width: 100%; height: 100%;
+      background: transparent !important;
+      overflow: hidden;
+      color: white;
+    }
+
+    /* ---------- 遮罩容器：overflow 裁剪 ---------- */
+    #lyric-mask {
+      width: 100%; height: 100%;
+      position: relative;
+      overflow: hidden;
+    }
+
+    /* app 容器：填满视口 */
+    #app {
+      width: 100%; height: 100%;
+      background: transparent !important;
+    }
+
+    /* ---------- Letterbox 遮罩条（灰底，便于观察阴影） ---------- */
+    #top-mask-bar, #bottom-mask-bar {
+      position: absolute; left: 0; width: 100%;
+      background: #2a2a2f;
+      pointer-events: none; z-index: 10;
+    }
+    #top-mask-bar { top: 0; }
+    #bottom-mask-bar { bottom: 0; }
+
+    /* ---------- 字体隔离 ---------- */
+    /* 原歌词使用 orig-font */
+    .FmKaba_lyricLine > :nth-child(1),
+    .FmKaba_lyricBgLine > :nth-child(1),
+    .FmKaba_lyricDuetLine > :nth-child(1) {
+      font-family: "AMLL-Orig", "PingFang SC", "Microsoft YaHei", sans-serif !important;
+      font-weight: normal !important;
+    }
+
+    /* 翻译歌词使用 trans-font */
+    .FmKaba_lyricLine > :nth-child(2),
+    .FmKaba_lyricBgLine > :nth-child(2),
+    .FmKaba_lyricDuetLine > :nth-child(2) {
+      font-family: "AMLL-Trans", "PingFang SC", "Microsoft YaHei", sans-serif !important;
+      font-weight: normal !important;
+      font-size: 0.7em !important;
+    }
+
+    /* 罗马音隐藏 */
+    .FmKaba_lyricLine > :nth-child(3),
+    .FmKaba_lyricBgLine > :nth-child(3),
+    .FmKaba_lyricDuetLine > :nth-child(3) {
+      display: none;
+    }
+
+    /* ---------- 白色文字 ---------- */
+    .amll-lyric-player {
+      --amll-lp-color: white;
+    }
+
+    /* ---------- 错误浮层 ---------- */
+    #error-overlay {
+      display: none;
+      position: fixed; inset: 0;
+      background: rgba(20, 20, 20, 0.95);
+      color: #f44; font-family: monospace;
+      font-size: 14px; padding: 40px;
+      white-space: pre-wrap; z-index: 9999;
+      line-height: 1.6;
+    }
+
+    /* ---------- 动态字体覆盖（预览模式注入） ---------- */
+    #__amll-dynamic-overrides {}
+  </style>
+
+  <!-- 提前加载 CJS 依赖的 UMD 版本 -->
+  <script src="/node_modules/eventemitter3/umd/eventemitter3.js"></script>
+  <script src="/node_modules/earcut/dist/earcut.dev.js"></script>
+
+  <!-- 浏览器没有 process 全局变量 -->
+  <script>
+    window.process = { env: { NODE_ENV: "production" } };
+  </script>
+
+  <!-- importmap -->
+  <script type="importmap">
+  {
+    "imports": {
+      "@applemusic-like-lyrics/core":    "/node_modules/@applemusic-like-lyrics/core/dist/amll-core.mjs",
+      "@applemusic-like-lyrics/ttml":    "/node_modules/@applemusic-like-lyrics/ttml/dist/amll-ttml.mjs",
+      "gl-matrix":                       "/node_modules/gl-matrix/dist/esm/index.js",
+      "@pixi/app":                       "/node_modules/@pixi/app/lib/index.mjs",
+      "@pixi/core":                      "/node_modules/@pixi/core/lib/index.mjs",
+      "@pixi/display":                   "/node_modules/@pixi/display/lib/index.mjs",
+      "@pixi/filter-blur":               "/node_modules/@pixi/filter-blur/lib/index.mjs",
+      "@pixi/filter-bulge-pinch":        "/node_modules/@pixi/filter-bulge-pinch/dist/filter-bulge-pinch.mjs",
+      "@pixi/filter-color-matrix":       "/node_modules/@pixi/filter-color-matrix/lib/index.mjs",
+      "@pixi/sprite":                    "/node_modules/@pixi/sprite/lib/index.mjs",
+      "@pixi/color":                     "/node_modules/@pixi/color/lib/index.mjs",
+      "@pixi/constants":                 "/node_modules/@pixi/constants/lib/index.mjs",
+      "@pixi/extensions":                "/node_modules/@pixi/extensions/lib/index.mjs",
+      "@pixi/math":                      "/node_modules/@pixi/math/lib/index.mjs",
+      "@pixi/runner":                    "/node_modules/@pixi/runner/lib/index.mjs",
+      "@pixi/settings":                  "/node_modules/@pixi/settings/lib/index.mjs",
+      "@pixi/ticker":                    "/node_modules/@pixi/ticker/lib/index.mjs",
+      "@pixi/utils":                     "/node_modules/@pixi/utils/lib/index.mjs",
+      "@pixi/colord":                    "/node_modules/@pixi/colord/index.mjs",
+      "@pixi/colord/plugins/names":      "/node_modules/@pixi/colord/plugins/names.mjs",
+      "@ungap/structured-clone":         "/node_modules/@ungap/structured-clone/esm/index.js",
+      "ismobilejs":                      "/shims/ismobilejs.mjs",
+      "bezier-easing":                   "/node_modules/bezier-easing/src/index.js",
+      "eventemitter3":                   "/shims/eventemitter3.mjs",
+      "earcut":                          "/shims/earcut.mjs",
+      "url":                             "/shims/url.mjs"
+    }
+  }
+  </script>
+</head>
+<body>
+  <div id="lyric-mask">
+    <div id="app"></div>
+    <div id="top-mask-bar"></div>
+    <div id="bottom-mask-bar"></div>
+  </div>
+  <div id="error-overlay"></div>
+
+  <script type="module">
+    // ======== URL 参数解析 ========
+    const urlParams            = new URLSearchParams(window.location.search);
+    const mode                 = urlParams.get("mode") || "render";
+    const visibleLines         = parseInt(urlParams.get("visibleLines"), 10) || 3;
+    const ttmlQueryPath        = urlParams.get("ttmlPath") || "";
+    const alignPosition        = parseFloat(urlParams.get("alignPosition")) || 0.5;
+
+    // ======== DOM 引用 ========
+    const errorEl = document.getElementById("error-overlay");
+    const appEl   = document.getElementById("app");
+    function showError(msg) {
+      errorEl.textContent = msg;
+      errorEl.style.display = "block";
+      console.error(msg);
+    }
+
+    if (mode === "preview") {
+      // ════════════════════════════════════════════════════
+      //  预览模式 — AMLL LyricPlayer + letterbox 遮罩
+      // ════════════════════════════════════════════════════
+      const { LyricPlayer, LayoutAlignAnchor } = await import("@applemusic-like-lyrics/core");
+
+      // 预览使用灰底，让阴影可见（CSS 中有 !important，必须用 setProperty 覆盖）
+      document.body.style.setProperty("background", "#2a2a2f", "important");
+      appEl.style.setProperty("background", "#2a2a2f", "important");
+      appEl.style.overflow = "hidden";
+
+      var topBar = document.getElementById("top-mask-bar");
+      var bottomBar = document.getElementById("bottom-mask-bar");
+
+      // 10 行样本歌词（每行 ~2s，总长 20s）
+      function makeLine(words, trans, s, e) {
+        var w = [];
+        var len = words.length;
+        var dur = (e - s) / len;
+        for (var i = 0; i < len; i++) {
+          w.push({ word: words[i], startTime: s + i * dur, endTime: s + (i + 1) * dur });
+        }
+        return { words: w, translatedLyric: trans, romanLyric: "", startTime: s, endTime: e, isBG: false, isDuet: false };
+      }
+
+      var SAMPLE_LINES = [
+        makeLine(["桜","の","花","びらが","舞","い","降","りる"," ","Spring"," ","breeze"], "樱花花瓣飘落 春风拂面", 0, 2000),
+        makeLine(["君","と","歩","いた","この","道"," ","Memories"," ","remain"], "与你走过的这条路 回忆留存", 2000, 4000),
+        makeLine(["夜空","に","輝","く"," ","Starlight"," ","symphony"], "夜空中闪耀 星光交响曲", 4000, 6000),
+        makeLine(["遠","く","響","く","鐘","の","音"," ","Melody"," ","of"," ","dawn"], "远方回响的钟声 拂晓旋律", 6000, 8000),
+        makeLine(["虹","を","渡","る","鳥","たち"," ","Wings"," ","of"," ","Destiny"], "横跨彩虹的鸟儿 命运之翼", 8000, 10000),
+        makeLine(["時","に","流","されぬ","心"," ","Eternal"," ","flame"], "不为时光流逝的心 永恒之火", 10000, 12000),
+        makeLine(["静寂","の","森","に","月明","かり"," ","Silent"," ","night"], "寂静森林中的月光 静谧之夜", 12000, 14000),
+        makeLine(["波音","が","奏","でる"," ","Rhythm"," ","of"," ","life"], "海浪声奏响 生命节拍", 14000, 16000),
+        makeLine(["夢","の","続","きを","探","して"," ","Endless"," ","journey"], "寻找梦的延续 无尽旅程", 16000, 18000),
+        makeLine(["明日","へと","続く","道"," ","Promise"," ","land"], "通往明天的道路 应许之地", 18000, 20000),
+      ];
+
+      var currentVisLines = visibleLines;
+      var staticTime = 9000; // 第 5 行中间，该行为"当前焦点行"
+
+      var player = new LyricPlayer();
+      player.element.style.background = "#2a2a2f";
+      player.element.style.mixBlendMode = "normal";
+      appEl.appendChild(player.element);
+
+      function settleSprings(frames) {
+        frames = frames || 60;
+        for (var i = 0; i < frames; i++) player.update(16);
+      }
+
+      function getRowHeight() {
+        // 取所有行 wrapper 的最大高度，防止焦点行因缩放/加粗而更高时被裁切
+        var wrappers = document.querySelectorAll(".FmKaba_lyricLineWrapper");
+        var maxH = 0;
+        for (var i = 0; i < wrappers.length; i++) {
+          maxH = Math.max(maxH, wrappers[i].offsetHeight);
+        }
+        return maxH || (player.baseFontSize || 48) * 1.2 * 1.7;
+      }
+
+      function updateMaskBars() {
+        var rowH = getRowHeight();
+        rowH = Math.ceil(rowH * 1.10); // 10% 余量，防底部 descender 裁切（g/y/p 等）
+        var viewportH = window.innerHeight;
+        var visibleH = currentVisLines * rowH;
+
+        // 焦点行（第 5 行，0-indexed=4）的顶边
+        var focusRowTop = (viewportH - rowH) / 2;
+
+        // 焦点行上方显示的完整行数：偶数时下方多一行
+        var rowsAbove = Math.floor((currentVisLines - 1) / 2);
+
+        // 可见窗口顶边对齐行边界
+        var visibleTop = focusRowTop - rowsAbove * rowH;
+        visibleTop = Math.max(0, visibleTop);
+        if (visibleTop + visibleH > viewportH) {
+          visibleTop = viewportH - visibleH;
+        }
+
+        topBar.style.height = visibleTop + "px";
+        bottomBar.style.height = (viewportH - visibleTop - visibleH) + "px";
+      }
+
+      // 初始化：全视口渲染，对齐固定为居中
+      player.setLyricLines(SAMPLE_LINES);
+      player.setAlignAnchor(LayoutAlignAnchor.Center);
+      player.setAlignPosition(0.5); // 固定：焦点行始终在视口中央
+      await player.calcLayout(true, true);
+
+      player.setCurrentTime(staticTime, true);
+      settleSprings(60);
+
+      // 初始遮罩
+      updateMaskBars();
+      window.addEventListener("resize", function() { requestAnimationFrame(updateMaskBars); });
+
+      // 暴露接口
+      window.__amllStartTime = 0;
+      window.__amllReady = true;
+      window.__amllPauseAutoPlay = function() {};
+      window.__amllResumeAutoPlay = function() {};
+      window.__amllRenderFrame = function(timeMs) {
+        player.setCurrentTime(timeMs, true);
+        player.update(16);
+      };
+
+      window.__amllApplySettings = function(settings) {
+        // 字体 CSS 覆盖
+        var styleEl = document.getElementById("__amll-dynamic-overrides");
+        if (!styleEl) {
+          styleEl = document.createElement("style");
+          styleEl.id = "__amll-dynamic-overrides";
+          document.head.appendChild(styleEl);
+        }
+        var sel1 = ".FmKaba_lyricLine > :nth-child(1),.FmKaba_lyricBgLine > :nth-child(1),.FmKaba_lyricDuetLine > :nth-child(1)";
+        var sel2 = ".FmKaba_lyricLine > :nth-child(2),.FmKaba_lyricBgLine > :nth-child(2),.FmKaba_lyricDuetLine > :nth-child(2)";
+        var rules = [];
+        if (settings.origFontSize)   rules.push(sel1 + "{font-size:" + settings.origFontSize + "!important}");
+        if (settings.origFontWeight) rules.push(sel1 + "{font-weight:" + settings.origFontWeight + "!important}");
+        if (settings.origFontFamily) rules.push(sel1 + "{font-family:" + settings.origFontFamily + "!important}");
+        if (settings.transFontSize)   rules.push(sel2 + "{font-size:" + settings.transFontSize + "!important}");
+        if (settings.transFontWeight) rules.push(sel2 + "{font-weight:" + settings.transFontWeight + "!important}");
+        if (settings.transFontFamily) rules.push(sel2 + "{font-family:" + settings.transFontFamily + "!important}");
+
+        // 描边特效
+        if (settings.stroke && settings.stroke.enabled) {
+          var strokeRule = "-webkit-text-stroke:" + settings.stroke.width + "px " + settings.stroke.color + " !important";
+          var strokeSelector = ".FmKaba_lyricLine,.FmKaba_lyricBgLine,.FmKaba_lyricDuetLine";
+          rules.push(strokeSelector + "{" + strokeRule + "}");
+        }
+
+        // 阴影特效（默认黑色半透明，双层：紧贴核心 + 扩散阴影）
+        if (settings.shadow && settings.shadow.enabled) {
+          var sh = settings.shadow;
+          // 核心阴影紧贴文字，保证白底上文字依然可辨
+          var coreShadow = "0 0 1px rgba(0,0,0," + sh.opacity + ")";
+          var mainShadow = sh.offsetX + "px " + sh.offsetY + "px " + sh.blur + "px rgba(0,0,0," + sh.opacity + ")";
+          var shadowRule = "text-shadow:" + coreShadow + "," + mainShadow + " !important";
+          var shadowSelector = ".FmKaba_lyricLine,.FmKaba_lyricBgLine,.FmKaba_lyricDuetLine";
+          rules.push(shadowSelector + "{" + shadowRule + "}");
+        }
+
+        styleEl.textContent = rules.join("\n");
+
+        // 可见行数（只改遮罩，不动歌词）
+        if (typeof settings.visibleLines === "number") {
+          currentVisLines = settings.visibleLines;
+        }
+
+        // 字体变化后重算布局 + 稳定 springs + 更新遮罩
+        player.calcLayout(true, true).then(function() {
+          player.setCurrentTime(staticTime, true);
+          settleSprings(60);
+          updateMaskBars();
+        });
+      };
+
+      console.log("[amll] preview mode ready (letterbox)");
+    } else {
+      // ════════════════════════════════════════════════════
+      //  渲染模式 — 加载 AMLL 引擎 + TTML
+      // ════════════════════════════════════════════════════
+      const [{ LyricPlayer, LayoutAlignAnchor }, { parseTTML }] = await Promise.all([
+        import("@applemusic-like-lyrics/core"),
+        import("@applemusic-like-lyrics/ttml"),
+      ]);
+
+      const origFontSize      = urlParams.get("origFontSize") || "";
+      const transFontSize     = urlParams.get("transFontSize") || "";
+      const origFontWeight    = urlParams.get("origFontWeight") || "";
+      const transFontWeight   = urlParams.get("transFontWeight") || "";
+      const origFontFamily    = urlParams.get("origFontFamily") || "";
+      const transFontFamily   = urlParams.get("transFontFamily") || "";
+      const strokeEnabled     = urlParams.get("strokeEnabled") === "1";
+      const strokeColor       = urlParams.get("strokeColor") || "#000000";
+      const strokeWidth       = parseFloat(urlParams.get("strokeWidth")) || 3;
+      const shadowEnabled     = urlParams.get("shadowEnabled") === "1";
+      const shadowOffsetX     = parseFloat(urlParams.get("shadowOffsetX")) || 1;
+      const shadowOffsetY     = parseFloat(urlParams.get("shadowOffsetY")) || 2;
+      const shadowBlur        = parseFloat(urlParams.get("shadowBlur")) || 2;
+      const shadowOpacity     = parseFloat(urlParams.get("shadowOpacity")) || 0.7;
+
+      // Inject dynamic CSS
+      const overrides = [];
+      const sel1 = ".FmKaba_lyricLine > :nth-child(1),.FmKaba_lyricBgLine > :nth-child(1),.FmKaba_lyricDuetLine > :nth-child(1)";
+      const sel2 = ".FmKaba_lyricLine > :nth-child(2),.FmKaba_lyricBgLine > :nth-child(2),.FmKaba_lyricDuetLine > :nth-child(2)";
+      const allTextSel = ".FmKaba_lyricLine,.FmKaba_lyricBgLine,.FmKaba_lyricDuetLine";
+      if (origFontSize)  overrides.push(sel1 + "{font-size:" + origFontSize + "!important}");
+      if (transFontSize)  overrides.push(sel2 + "{font-size:" + transFontSize + "!important}");
+      if (origFontWeight) overrides.push(sel1 + "{font-weight:" + origFontWeight + "!important}");
+      if (transFontWeight)overrides.push(sel2 + "{font-weight:" + transFontWeight + "!important}");
+      if (origFontFamily) overrides.push(sel1 + "{font-family:" + origFontFamily + "!important}");
+      if (transFontFamily)overrides.push(sel2 + "{font-family:" + transFontFamily + "!important}");
+
+      if (strokeEnabled) {
+        overrides.push(allTextSel + "{-webkit-text-stroke:" + strokeWidth + "px " + strokeColor + " !important}");
+      }
+      if (shadowEnabled) {
+        overrides.push(allTextSel + "{text-shadow:0 0 1px rgba(0,0,0," + shadowOpacity + ")," + shadowOffsetX + "px " + shadowOffsetY + "px " + shadowBlur + "px rgba(0,0,0," + shadowOpacity + ") !important}");
+      }
+
+      if (overrides.length) {
+        var s = document.createElement("style");
+        s.textContent = overrides.join("\n");
+        document.head.appendChild(s);
+      }
+
+      try {
+        var player = new LyricPlayer();
+        player.element.style.background = "transparent";
+        player.element.style.mixBlendMode = "normal";
+        appEl.appendChild(player.element);
+
+        function resizeMask() {
+          var wrappers = document.querySelectorAll(".FmKaba_lyricLineWrapper");
+          var maxH = 0;
+          for (var i = 0; i < wrappers.length; i++) {
+            maxH = Math.max(maxH, wrappers[i].offsetHeight);
+          }
+          var rowH = maxH || (player.baseFontSize || 48) * 1.2 * 1.7;
+          rowH = Math.ceil(rowH * 1.10); // 10% 余量，防底部裁切
+          appEl.style.height = (visibleLines * rowH) + "px";
+        }
+
+        var ttmlApiUrl = ttmlQueryPath ? "/api/ttml?path=" + encodeURIComponent(ttmlQueryPath) : "/api/ttml";
+        var resp = await fetch(ttmlApiUrl);
+        if (!resp.ok) throw new Error("TTML HTTP " + resp.status + ": " + resp.statusText);
+        var ttml = await resp.text();
+        var parsed = parseTTML(ttml);
+        if (!parsed.lines || !parsed.lines.length) throw new Error("TTML parse returned empty");
+
+        player.setLyricLines(parsed.lines);
+        player.setAlignAnchor(LayoutAlignAnchor.Center);
+        player.setAlignPosition(alignPosition);
+        await player.calcLayout(true, true);
+
+        var autoPlayPaused = false;
+        window.__amllPauseAutoPlay = function() { autoPlayPaused = true; };
+        window.__amllResumeAutoPlay = function() { autoPlayPaused = false; };
+
+        var startTime = parsed.lines[0].startTime;
+        var endTime = parsed.lines[parsed.lines.length - 1].endTime;
+        var realStart = performance.now();
+        var initialResizeDone = false;
+        var readySignaled = false;
+
+        function tick() {
+          if (!autoPlayPaused) {
+            var elapsed = performance.now() - realStart;
+            var t = startTime + elapsed;
+            if (t > endTime + 2000) {
+              realStart = performance.now();
+              t = startTime;
+            }
+            player.setCurrentTime(t);
+            player.update(16);
+
+            if (!initialResizeDone && player.baseFontSize > 0 && document.querySelector(".FmKaba_lyricLineWrapper")) {
+              resizeMask();
+              window.addEventListener("resize", resizeMask);
+              initialResizeDone = true;
+            }
+            if (!readySignaled && initialResizeDone) {
+              window.__amllStartTime = startTime;
+              window.__amllRenderFrame = function(timeMs) {
+                player.setCurrentTime(timeMs, true);
+                player.update(16);
+                resizeMask();
+              };
+              window.__amllReady = true;
+              readySignaled = true;
+            }
+          }
+          requestAnimationFrame(tick);
+        }
+        requestAnimationFrame(tick);
+
+        console.log("[amll] render mode initialized");
+      } catch (err) {
+        showError("[致命错误] " + err.message + "\n\n" + (err.stack || ""));
+      }
+    }
+  </script>
+</body>
+</html>

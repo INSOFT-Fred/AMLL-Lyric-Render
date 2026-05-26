@@ -1,0 +1,11 @@
+{
+  "permissions": {
+    "allow": [
+      "PowerShell(Get-ChildItem \"D:\\\\projects\\\\AMLL Lyric Render\" -Directory | Where-Object { $_.Name -ne \"node_modules\" } | Select-Object Name)",
+      "PowerShell(npm *)",
+      "PowerShell(npx vite build 2>&1)",
+      "PowerShell(npx tsc --noEmit 2>&1)",
+      "Skill(update-config)"
+    ]
+  }
+}

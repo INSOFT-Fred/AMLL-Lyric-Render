@@ -1,0 +1,94 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  * {
+    margin: 0;
+    padding: 0;
+    box-sizing: border-box;
+  }
+
+  html, body, #root {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #0b0b0d;
+    color: #e4e4e7;
+    font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+    font-size: 13px;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* Custom scrollbar */
+  ::-webkit-scrollbar { width: 4px; height: 4px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: #3f3f46; border-radius: 2px; }
+  ::-webkit-scrollbar-thumb:hover { background: #52525b; }
+
+  /* Range input styling */
+  input[type="range"] {
+    -webkit-appearance: none;
+    appearance: none;
+    height: 4px;
+    background: #3f3f46;
+    border-radius: 2px;
+    outline: none;
+    cursor: pointer;
+  }
+  input[type="range"]::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: #60a5fa;
+    cursor: pointer;
+    border: none;
+    box-shadow: 0 0 0 2px rgba(96, 165, 250, 0.3);
+  }
+
+  /* Select styling */
+  select {
+    -webkit-appearance: none;
+    appearance: none;
+    background-image: url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' fill='none' viewBox='0 0 20 20'%3e%3cpath stroke='%23a1a1aa' stroke-linecap='round' stroke-linejoin='round' stroke-width='1.5' d='M6 8l4 4 4-4'/%3e%3c/svg%3e");
+    background-position: right 4px center;
+    background-repeat: no-repeat;
+    background-size: 16px;
+    padding-right: 24px;
+  }
+}
+
+@layer components {
+  .section-title {
+    @apply text-[10px] font-semibold uppercase tracking-[0.08em] text-zinc-500 mb-3;
+  }
+  .input-field {
+    @apply w-full h-8 px-2.5 text-xs bg-zinc-900 border border-zinc-700 rounded-md text-zinc-100
+           placeholder:text-zinc-500 focus:outline-none focus:ring-1 focus:ring-blue-500 focus:border-blue-500
+           transition-all duration-150;
+  }
+  .btn-primary {
+    @apply h-8 px-4 text-xs font-medium bg-blue-600 text-white rounded-md
+           hover:bg-blue-500 active:bg-blue-700 disabled:opacity-40 disabled:cursor-not-allowed
+           transition-all duration-150 cursor-pointer;
+  }
+  .btn-secondary {
+    @apply h-8 px-4 text-xs font-medium bg-zinc-800 text-zinc-300 border border-zinc-700 rounded-md
+           hover:bg-zinc-700 hover:text-zinc-100 active:bg-zinc-600
+           transition-all duration-150 cursor-pointer;
+  }
+  .btn-danger {
+    @apply h-8 px-4 text-xs font-medium bg-zinc-800 text-red-400 border border-red-500/30 rounded-md
+           hover:bg-red-500/10 hover:text-red-300
+           transition-all duration-150 cursor-pointer;
+  }
+}
+
+/* Draggable region for frameless window */
+.titlebar-drag { -webkit-app-region: drag; }
+.titlebar-no-drag { -webkit-app-region: no-drag; }
+
+/* webview transparency */
+webview { background: transparent !important; }

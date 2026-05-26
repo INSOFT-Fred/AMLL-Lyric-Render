@@ -1,0 +1,9 @@
+{
+  "permissions": {
+    "defaultMode": "bypassPermissions"
+  },
+  "statusLine": {
+    "type": "command",
+    "command": "$j = $input | ConvertFrom-Json; $m = $j.model.display_name; $r = $j.context_window.remaining_percentage; if ($r) { \"$m  |  $r% free\" } else { $m }"
+  }
+}

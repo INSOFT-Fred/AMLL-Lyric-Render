@@ -1,0 +1,38 @@
+appId: com.amll.lyric-render
+productName: AMLL Lyric Render
+copyright: Copyright (c) 2024
+
+directories:
+  output: release
+  buildResources: build
+
+files:
+  - electron/**/*
+  - dist/renderer/**/*
+  - index.js
+  - render.js
+  - index.html
+  - assets/**/*
+  - shims/**/*
+  - node_modules/**/*
+  - package.json
+
+extraResources: []
+
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  icon: null
+
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: AMLL Lyric Render
+
+asar: true
+asarUnpack:
+  - node_modules/puppeteer/**
