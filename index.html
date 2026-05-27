@@ -461,7 +461,7 @@
             if (!readySignaled && initialResizeDone) {
               window.__amllStartTime = startTime;
               window.__amllRenderFrame = function(timeMs) {
-                player.setCurrentTime(timeMs, true);
+                player.setCurrentTime(timeMs);
                 player.update(16);
                 resizeMask();
               };
