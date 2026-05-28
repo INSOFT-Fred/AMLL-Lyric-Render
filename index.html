@@ -460,20 +460,20 @@
             }
             if (!readySignaled && initialResizeDone) {
               window.__amllStartTime = startTime;
-              window.__amllRenderFrame = function(timeMs) {
-                player.setCurrentTime(timeMs);
-                player.update(16);
+              window.__amllRenderFrame = function(timeMs, msPerFrame) {
+                // skipAnimation=true：让弹簧从当前状态自然演进到目标时间，
+                // 而不是触发 AMLL 的"用户跳转"过渡动画（会导致逐字动画加速 + 弹簧回弹消失）
+                player.setCurrentTime(timeMs, true);
+                player.update(msPerFrame || 16);
                 resizeMask();
               };
-              // 分段渲染预热：强制弹簧跳到指定时刻的稳定位置，
-              // 消除新 Worker 冷启动时的滑动动画。
-              window.__amllWarmup = async function(timeMs) {
+              window.__amllWarmup = async function(timeMs, msPerFrame) {
+                var delta = msPerFrame || 16;
                 player.setCurrentTime(timeMs, true);
-                // calcLayout(sync=false, force=true) 对所有行的 posY/bgSlideY
-                // 调用 setPosition()，令弹簧瞬间跳到目标位置（零速度、零加速度）
                 await player.calcLayout(false, true);
-                // 再跑 60 次 update 收敛缩放/透明度等其余弹簧
-                for (var i = 0; i < 60; i++) player.update(16);
+                // 推进足够的弹簧时间（约 2s）确保所有弹簧收敛
+                var steps = Math.ceil(2000 / delta);
+                for (var i = 0; i < steps; i++) player.update(delta);
                 resizeMask();
                 return new Promise(function(r) { requestAnimationFrame(r); });
               };

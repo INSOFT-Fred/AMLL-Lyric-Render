@@ -32,6 +32,9 @@ interface RenderParamsActions {
   setFps: (fps: number) => void;
   setOutputPath: (path: string) => void;
   setServerPort: (port: number) => void;
+  setParallel: (v: boolean) => void;
+  setConcurrency: (n: number) => void;
+  setOverlapMs: (n: number) => void;
   setIsRendering: (v: boolean) => void;
   setRenderProgress: (p: RenderProgress | null) => void;
   addLog: (message: string) => void;
@@ -58,6 +61,10 @@ const defaults: RenderParams = {
   outputPath: './output.mov',
   serverPort: 3000,
   serverHost: 'http://localhost',
+  // 并行渲染选项
+  parallel: false,
+  concurrency: navigator.hardwareConcurrency || 4,
+  overlapMs: 3000,
 };
 
 const initialState: RenderParamsState = {
@@ -94,6 +101,9 @@ export const useRenderParamsStore = create<RenderParamsState & RenderParamsActio
   setFps: (fps) => set({ fps }),
   setOutputPath: (path) => set({ outputPath: path }),
   setServerPort: (port) => set({ serverPort: port }),
+  setParallel: (v) => set({ parallel: v }),
+  setConcurrency: (n) => set({ concurrency: n }),
+  setOverlapMs: (n) => set({ overlapMs: n }),
   setIsRendering: (v) => set({ isRendering: v }),
   setRenderProgress: (p) => set({ renderProgress: p }),
   addLog: (message) =>

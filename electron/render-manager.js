@@ -4,11 +4,194 @@ const fs = require('fs');
 
 let renderProcess = null;
 
+// ─────────────────────────────────────────
+// 聚合进度状态
+// ─────────────────────────────────────────
+
+const state = {
+  phase: 'idle',          // idle | planning | rendering | concat | cleanup | done | error
+  totalFrames: 0,
+  currentFrames: 0,
+  percent: 0,
+  elapsed: 0,
+  eta: 0,
+  activeWorkers: 0,
+  completedSegments: 0,
+  totalSegments: 0,
+  workers: {},            // workerId -> workerState
+  segments: {},            // segmentIndex -> segmentState
+  outputPath: '',
+};
+
+// 旧的纯文本 progress 正则（向后兼容单线程模式）
+const legacyProgressRegex = /\[render\].*?(\d+)\/(\d+)\s*\((\d+\.?\d*)%\).*?elapsed\s+(\d+)s\s*\|\s*ETA\s+(\d+)s/;
+
+function resetState() {
+  state.phase = 'idle';
+  state.totalFrames = 0;
+  state.currentFrames = 0;
+  state.percent = 0;
+  state.elapsed = 0;
+  state.eta = 0;
+  state.activeWorkers = 0;
+  state.completedSegments = 0;
+  state.totalSegments = 0;
+  state.workers = {};
+  state.segments = {};
+}
+
+function aggregateProgress() {
+  const totalFrames = state.totalFrames;
+  if (totalFrames <= 0) return;
+
+  let completedFrames = 0;
+  const segKeys = Object.keys(state.segments);
+  let doneSegs = 0;
+  let activeWorkers = 0;
+
+  for (const k of segKeys) {
+    const seg = state.segments[k];
+    const segFrames = seg.outputEndFrameExclusive - seg.outputStartFrame;
+
+    if (seg.status === 'done' || seg.status === 'encoded') {
+      completedFrames += segFrames;
+      if (seg.status === 'done') doneSegs++;
+    } else {
+      // 进行中的段：用本段已截图帧数（localFrames）估算贡献
+      const wid = String(seg.segmentIndex);
+      const w = state.workers[wid];
+      if (w && w.localFrames) {
+        completedFrames += w.localFrames;
+      }
+      if (w && w.status === 'rendering') activeWorkers++;
+    }
+  }
+
+  state.currentFrames = completedFrames;
+  state.percent = parseFloat(((completedFrames / totalFrames) * 100).toFixed(1));
+  state.activeWorkers = activeWorkers;
+  state.completedSegments = doneSegs;
+}
+
+function sendProgress(eventSender) {
+  aggregateProgress();
+  eventSender('render:progress', {
+    phase: state.phase,
+    overall: {
+      currentFrames: state.currentFrames,
+      totalFrames: state.totalFrames,
+      percent: state.percent,
+      elapsed: state.elapsed,
+      eta: state.eta,
+      activeWorkers: state.activeWorkers,
+      completedSegments: state.completedSegments,
+      totalSegments: state.totalSegments,
+    },
+    workers: Object.values(state.workers),
+    segments: Object.values(state.segments),
+  });
+}
+
+function handleRenderEvent(evt, eventSender) {
+  switch (evt.type) {
+    case 'planning-done':
+      state.totalSegments = evt.totalSegments;
+      state.totalFrames = evt.totalGlobalFrames;
+      state.phase = 'rendering';
+      evt.segments.forEach(s => {
+        state.segments[String(s.segmentIndex)] = {
+          segmentIndex: s.segmentIndex,
+          status: 'queued',
+          outputStartFrame: s.outputStartFrame,
+          outputEndFrameExclusive: s.outputEndFrameExclusive,
+        };
+      });
+      sendProgress(eventSender);
+      break;
+
+    case 'segment-status':
+      if (state.segments[String(evt.segmentIndex)]) {
+        state.segments[String(evt.segmentIndex)].status = evt.status;
+      }
+      sendProgress(eventSender);
+      break;
+
+    case 'worker-progress': {
+      const wid = String(evt.workerId);
+      if (!state.workers[wid]) {
+        state.workers[wid] = { workerId: evt.workerId, segmentIndex: evt.segmentIndex, status: 'rendering' };
+      }
+      // percent 为本段内进度（0-100），localFrames/localTotal 为本段帧计数
+      state.workers[wid].percent = evt.percent;
+      state.workers[wid].localFrames = evt.localFrames;
+      state.workers[wid].localTotal = evt.localTotal;
+      state.workers[wid].elapsed = evt.elapsed;
+      state.workers[wid].eta = evt.eta;
+      state.elapsed = evt.elapsed;
+      state.eta = evt.eta;
+      sendProgress(eventSender);
+      break;
+    }
+
+    case 'encoding-segment': {
+      const segIdx = String(evt.segmentIndex);
+      if (state.segments[segIdx]) {
+        state.segments[segIdx].status = 'encoding';
+      }
+      sendProgress(eventSender);
+      break;
+    }
+
+    case 'encoding-segment-done': {
+      const segIdx = String(evt.segmentIndex);
+      if (state.segments[segIdx]) {
+        state.segments[segIdx].status = 'encoded';
+      }
+      sendProgress(eventSender);
+      break;
+    }
+
+    case 'segment-complete': {
+      const segIdx = String(evt.segmentIndex);
+      if (state.segments[segIdx]) {
+        state.segments[segIdx].status = 'done';
+        state.segments[segIdx].videoPath = evt.videoPath;
+      }
+      if (state.workers[String(evt.segmentIndex)]) {
+        state.workers[String(evt.segmentIndex)].status = 'done';
+      }
+      sendProgress(eventSender);
+      break;
+    }
+
+    case 'worker-complete': {
+      const wid = String(evt.workerId);
+      if (state.workers[wid]) state.workers[wid].status = 'done';
+      break;
+    }
+
+    case 'phase':
+      state.phase = evt.phase;
+      sendProgress(eventSender);
+      break;
+
+    case 'orchestrator-complete':
+      state.phase = 'done';
+      state.percent = 100;
+      sendProgress(eventSender);
+      break;
+  }
+}
+
 function startRender(params, eventSender) {
   return new Promise((resolve, reject) => {
+    resetState();
+    state.outputPath = params.outputPath || '';
+
     const renderPath = path.join(__dirname, '..', 'render.js');
     const args = [
       renderPath,
+      `--mode=${params.parallel ? 'orchestrator' : 'single'}`,
       `--width=${params.width}`,
       `--height=${params.height}`,
       `--fps=${params.fps}`,
@@ -18,6 +201,12 @@ function startRender(params, eventSender) {
       `--server-port=${params.serverPort}`,
       `--server-host=${params.serverHost}`,
     ];
+
+    if (params.parallel) {
+      if (params.concurrency) args.push(`--concurrency=${params.concurrency}`);
+      if (params.overlapMs)   args.push(`--overlap-ms=${params.overlapMs}`);
+    }
+
     if (params.origFontSize)    args.push(`--orig-font-size=${params.origFontSize}`);
     if (params.transFontSize)   args.push(`--trans-font-size=${params.transFontSize}`);
     if (params.origFontWeight)  args.push(`--orig-font-weight=${params.origFontWeight}`);
@@ -44,21 +233,37 @@ function startRender(params, eventSender) {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
-    const progressRegex = /\[render\].*?(\d+)\/(\d+)\s*\((\d+\.?\d*)%\).*?elapsed\s+(\d+)s\s*\|\s*ETA\s+(\d+)s/;
-
     renderProcess.stdout.on('data', (data) => {
       const text = data.toString();
       const lines = text.split('\n').filter(l => l.trim());
       for (const line of lines) {
         eventSender('render:log', { message: line.trim() });
-        const match = line.match(progressRegex);
-        if (match) {
+
+        // 结构化事件
+        if (line.startsWith('[render-event]')) {
+          try {
+            const evt = JSON.parse(line.replace('[render-event]', '').trim());
+            handleRenderEvent(evt, eventSender);
+          } catch (_) { /* ignore parse errors */ }
+        }
+
+        // 旧的 progress 日志（向后兼容 single 模式）
+        const match = line.match(legacyProgressRegex);
+        if (match && state.phase !== 'rendering') {
+          // single 模式没有 orchestrator 的结构化事件，降级到旧格式
           eventSender('render:progress', {
-            current: parseInt(match[1], 10),
-            total: parseInt(match[2], 10),
-            percent: parseFloat(match[3]),
-            elapsed: parseInt(match[4], 10),
-            eta: parseInt(match[5], 10),
+            overall: {
+              currentFrames: parseInt(match[1], 10),
+              totalFrames: parseInt(match[2], 10),
+              percent: parseFloat(match[3]),
+              elapsed: parseInt(match[4], 10),
+              eta: parseInt(match[5], 10),
+              activeWorkers: 0,
+              completedSegments: 0,
+              totalSegments: 0,
+            },
+            workers: [],
+            segments: [],
           });
         }
       }
@@ -75,9 +280,11 @@ function startRender(params, eventSender) {
     renderProcess.on('exit', (code) => {
       renderProcess = null;
       if (code === 0) {
+        state.phase = 'done';
         eventSender('render:complete', { outputPath: params.outputPath });
         resolve({ success: true });
       } else {
+        state.phase = 'error';
         eventSender('render:error', { error: `Process exited with code ${code}` });
         resolve({ success: false, code });
       }
@@ -107,13 +314,20 @@ function cancelRender() {
       }, 5000);
     }
 
-    // Clean up frames cache
-    const frameDir = path.join(__dirname, '..', 'frames_cache');
+    // Clean up temp render job directories
     try {
-      if (fs.existsSync(frameDir)) {
-        fs.rmSync(frameDir, { recursive: true });
+      const tempBase = path.join(__dirname, '..', 'temp');
+      if (fs.existsSync(tempBase)) {
+        const dirs = fs.readdirSync(tempBase).filter(d => d.startsWith('render-job-'));
+        for (const d of dirs) {
+          try { fs.rmSync(path.join(tempBase, d), { recursive: true }); } catch (_) {}
+        }
       }
     } catch (_) { /* ignore cleanup errors */ }
+
+    // Legacy frames_cache cleanup
+    const frameDir = path.join(__dirname, '..', 'frames_cache');
+    try { if (fs.existsSync(frameDir)) fs.rmSync(frameDir, { recursive: true }); } catch (_) {}
   }
 }
 

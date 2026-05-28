@@ -9,13 +9,8 @@ export function useRenderProgress() {
 
   useEffect(() => {
     const unsubProgress = window.electronAPI.on(IPC_EVENTS.RENDER_PROGRESS, (data: any) => {
-      setRenderProgress({
-        current: data.current,
-        total: data.total,
-        percent: data.percent,
-        elapsed: data.elapsed,
-        eta: data.eta,
-      });
+      // 直接使用后端发送的完整聚合进度对象
+      setRenderProgress(data);
     });
 
     const unsubLog = window.electronAPI.on(IPC_EVENTS.RENDER_LOG, (data: any) => {

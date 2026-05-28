@@ -46,14 +46,47 @@ export interface RenderParams {
   outputPath: string;
   serverPort: number;
   serverHost: string;
+  // 并行渲染参数
+  parallel?: boolean;
+  concurrency?: number;
+  overlapMs?: number;
 }
 
-export interface RenderProgress {
-  current: number;
-  total: number;
+export interface WorkerState {
+  workerId: number | string;
+  segmentIndex: number;
+  status: 'warming' | 'rendering' | 'done' | 'error';
+  percent: number;
+  localFrames?: number;
+  localTotal?: number;
+  elapsed: number;
+  eta: number;
+}
+
+export interface SegmentState {
+  segmentIndex: number;
+  status: 'queued' | 'warming' | 'rendering' | 'encoding' | 'encoded' | 'done' | 'error';
+  outputStartFrame: number;
+  outputEndFrameExclusive: number;
+  videoPath?: string;
+}
+
+export interface OverallProgress {
+  currentFrames: number;
+  totalFrames: number;
   percent: number;
   elapsed: number;
   eta: number;
+  activeWorkers: number;
+  completedSegments: number;
+  totalSegments: number;
+}
+
+export interface RenderProgress {
+  phase: 'idle' | 'planning' | 'rendering' | 'encoding' | 'concat' | 'cleanup' | 'done' | 'error';
+  overall: OverallProgress;
+  workers: WorkerState[];
+  segments: SegmentState[];
 }
 
 export interface RenderLogEntry {

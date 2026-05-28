@@ -1,4 +1,5 @@
 import { IPC } from '../lib/ipc-channels';
+import { useRenderParamsStore } from '../store/renderParamsStore';
 
 interface Props {
   width: number; height: number; fps: number; outputPath: string;
@@ -86,6 +87,63 @@ export function OutputSettings({
           <button onClick={handleBrowse} className="btn-secondary text-[11px]">Browse</button>
         </div>
       </div>
+
+      {/* Parallel Rendering */}
+      <ParallelSettings />
+    </div>
+  );
+}
+
+function ParallelSettings() {
+  const parallel = useRenderParamsStore((s) => s.parallel);
+  const concurrency = useRenderParamsStore((s) => s.concurrency);
+  const overlapMs = useRenderParamsStore((s) => s.overlapMs);
+  const setParallel = useRenderParamsStore((s) => s.setParallel);
+  const setConcurrency = useRenderParamsStore((s) => s.setConcurrency);
+  const setOverlapMs = useRenderParamsStore((s) => s.setOverlapMs);
+
+  return (
+    <div className="space-y-1.5">
+      <div className="flex items-center justify-between">
+        <label className="text-[11px] font-medium text-zinc-400">Parallel Rendering</label>
+        <button
+          onClick={() => setParallel(!parallel)}
+          className={`w-9 h-5 rounded-full transition-all duration-200 cursor-pointer ${
+            parallel ? 'bg-blue-600' : 'bg-zinc-700'
+          }`}
+        >
+          <div className={`w-4 h-4 rounded-full bg-white transition-transform duration-200 ${
+            parallel ? 'translate-x-[18px]' : 'translate-x-[2px]'
+          }`} />
+        </button>
+      </div>
+
+      {parallel && (
+        <div className="space-y-2 pl-2 border-l-2 border-zinc-700">
+          <div className="flex items-center gap-2">
+            <span className="text-[10px] text-zinc-500 w-16 shrink-0">Workers</span>
+            <input
+              type="number"
+              min={1} max={16}
+              value={concurrency}
+              onChange={(e) => setConcurrency(Math.max(1, parseInt(e.target.value, 10) || 1))}
+              className="input-field w-16 text-center"
+            />
+            <span className="text-[10px] text-zinc-600">并发进程数（自动均分帧数）</span>
+          </div>
+          <div className="flex items-center gap-2">
+            <span className="text-[10px] text-zinc-500 w-16 shrink-0">Overlap</span>
+            <input
+              type="number"
+              min={0} max={10000} step={100}
+              value={overlapMs}
+              onChange={(e) => setOverlapMs(Math.max(0, parseInt(e.target.value, 10) || 0))}
+              className="input-field w-16 text-center"
+            />
+            <span className="text-[10px] text-zinc-600">ms 预热 overlap</span>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
