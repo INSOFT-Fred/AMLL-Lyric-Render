@@ -2,6 +2,7 @@ const { ipcMain, dialog } = require('electron');
 const path = require('path');
 const { startServer, stopServer, isRunning } = require('./server-manager');
 const { startRender, cancelRender, isRendering } = require('./render-manager');
+const { getRenderEncoderById, replaceOutputExtension } = require('./render-encoders');
 
 function registerIpcHandlers(mainWindow) {
   // ── Server ──
@@ -38,9 +39,14 @@ function registerIpcHandlers(mainWindow) {
   });
 
   ipcMain.handle('dialog:save', async (_event, options) => {
+    const encoder = getRenderEncoderById(options?.encoder);
+    const defaultPath = replaceOutputExtension(
+      options?.defaultPath || path.join(__dirname, '..', 'output.mov'),
+      encoder.extension,
+    );
     const result = await dialog.showSaveDialog(mainWindow, {
-      filters: options.filters || [{ name: 'QuickTime Video', extensions: ['mov'] }],
-      defaultPath: options.defaultPath || path.join(__dirname, '..', 'output.mov'),
+      filters: options.filters || [{ name: encoder.outputName, extensions: [encoder.extension] }],
+      defaultPath,
     });
     return result.canceled ? null : result.filePath;
   });

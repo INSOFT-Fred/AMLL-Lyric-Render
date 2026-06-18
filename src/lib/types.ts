@@ -28,6 +28,8 @@ export interface ShadowSettings {
   opacity: number;
 }
 
+export type RenderEncoderId = 'prores_4444' | 'qtrle_alpha' | 'ffv1_alpha' | 'vp9_alpha_webm';
+
 export interface RenderParams {
   ttmlPath: string;
   visibleLines: number;
@@ -43,6 +45,7 @@ export interface RenderParams {
   width: number;
   height: number;
   fps: number;
+  encoder: RenderEncoderId;
   outputPath: string;
   serverPort: number;
   serverHost: string;

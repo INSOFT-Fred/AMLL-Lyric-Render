@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import type { RenderParams, RenderProgress, RenderLogEntry, StrokeSettings, ShadowSettings } from '../lib/types';
+import { DEFAULT_RENDER_ENCODER_ID } from '../lib/renderEncoders';
 
 interface RenderParamsState extends RenderParams {
   isRendering: boolean;
@@ -30,6 +31,7 @@ interface RenderParamsActions {
   setWidth: (w: number) => void;
   setHeight: (h: number) => void;
   setFps: (fps: number) => void;
+  setEncoder: (encoder: RenderParams['encoder']) => void;
   setOutputPath: (path: string) => void;
   setServerPort: (port: number) => void;
   setParallel: (v: boolean) => void;
@@ -58,6 +60,7 @@ const defaults: RenderParams = {
   width: 1920,
   height: 1080,
   fps: 30,
+  encoder: DEFAULT_RENDER_ENCODER_ID,
   outputPath: './output.mov',
   serverPort: 3000,
   serverHost: 'http://localhost',
@@ -99,6 +102,7 @@ export const useRenderParamsStore = create<RenderParamsState & RenderParamsActio
   setWidth: (w) => set({ width: w }),
   setHeight: (h) => set({ height: h }),
   setFps: (fps) => set({ fps }),
+  setEncoder: (encoder) => set({ encoder }),
   setOutputPath: (path) => set({ outputPath: path }),
   setServerPort: (port) => set({ serverPort: port }),
   setParallel: (v) => set({ parallel: v }),

@@ -15,7 +15,7 @@ export function RenderControls() {
       origFontFamily: s.origFontFamily, origFontSize: s.origFontSize, origFontWeight: s.origFontWeight,
       transFontFamily: s.transFontFamily, transFontSize: s.transFontSize, transFontWeight: s.transFontWeight,
       stroke: s.stroke, shadow: s.shadow,
-      width: s.width, height: s.height, fps: s.fps, outputPath: s.outputPath,
+      width: s.width, height: s.height, fps: s.fps, encoder: s.encoder, outputPath: s.outputPath,
       serverPort: s.serverPort, serverHost: s.serverHost,
       parallel: s.parallel,
       concurrency: s.concurrency,

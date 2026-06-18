@@ -22,6 +22,9 @@ const path = require("path");
 const http = require("http");
 const https = require("https");
 const { execSync, spawn } = require("child_process");
+const encoderDefinitions = require("./render-encoders.json");
+
+const END_PADDING_MS = 3000;
 
 // ─────────────────────────────────────────
 // 工具函数
@@ -38,6 +41,26 @@ function checkFfmpeg() {
   } catch {
     return false;
   }
+}
+
+function getRenderEncoderById(id) {
+  return encoderDefinitions.find((encoder) => encoder.id === id) ?? encoderDefinitions[0];
+}
+
+function quoteArg(value) {
+  return `"${String(value).replace(/"/g, '\\"')}"`;
+}
+
+function buildImageSequenceEncodeCommand({ fps, inputPattern, output, encoder }) {
+  const ffmpegArgs = [
+    "ffmpeg",
+    "-framerate", String(fps),
+    "-i", quoteArg(inputPattern),
+    "-c:v", encoder.ffmpegVideoCodec,
+    ...encoder.ffmpegArgs,
+    "-y", quoteArg(output),
+  ];
+  return ffmpegArgs.join(" ");
 }
 
 function isServerReachable(urlString) {
@@ -102,8 +125,10 @@ function parseLastTtmlTimestampMs(raw, attrName) {
  */
 function buildPageUrl(config) {
   const params = new URLSearchParams();
+  const tailHoldMs = Number.isFinite(config.tailHoldMs) ? config.tailHoldMs : END_PADDING_MS;
   params.set("visibleLines", String(config.visibleLines));
   params.set("ttmlPath", config.ttmlPath);
+  params.set("tailHoldMs", String(tailHoldMs));
   if (typeof config.alignPosition === "number" && Number.isFinite(config.alignPosition)) {
     params.set("alignPosition", String(config.alignPosition));
   }
@@ -469,6 +494,7 @@ async function renderFullMovie(config) {
   const { fps, output, ttmlPath, logEvent, reportProgress } = config;
   const msPerFrame = 1000 / fps;
   const prerollMs = 0;
+  const encoder = getRenderEncoderById(config.encoder);
 
   const raw = fs.readFileSync(path.resolve(__dirname, ttmlPath), "utf-8");
   const lastEndMs = parseLastTtmlTimestampMs(raw, "end");
@@ -476,7 +502,7 @@ async function renderFullMovie(config) {
 
   const lyricStartTime = parseTtmlTimestampMs(raw, "p", "begin") ?? 0;
   const globalStartMs = 0;
-  const totalFrames = Math.ceil((lastEndMs - globalStartMs) / msPerFrame);
+  const totalFrames = Math.ceil(((lastEndMs + END_PADDING_MS) - globalStartMs) / msPerFrame);
   const tempDir = path.join(__dirname, "frames_cache");
 
   if (fs.existsSync(tempDir)) fs.rmSync(tempDir, { recursive: true, force: true });
@@ -522,10 +548,14 @@ async function renderFullMovie(config) {
     process.exit(1);
   }
 
-  logEvent(`[render] ffmpeg encode (ProRes 4444 + Alpha)...`);
+  logEvent(`[render] ffmpeg encode (${encoder.label} + Alpha)...`);
   execSync(
-    `ffmpeg -framerate ${fps} -i "${tempDir}/frame_%06d.png" ` +
-    `-c:v prores_ks -profile:v 4444 -pix_fmt yuva444p10le -y "${output}"`,
+    buildImageSequenceEncodeCommand({
+      fps,
+      inputPattern: `${tempDir}/frame_%06d.png`,
+      output,
+      encoder,
+    }),
     { stdio: "inherit" }
   );
 
@@ -533,4 +563,13 @@ async function renderFullMovie(config) {
   logEvent(`[render] Completed: ${output}`);
 }
 
-module.exports = { renderSegment, renderFullMovie, buildPageUrl, isServerReachable, checkFfmpeg };
+module.exports = {
+  renderSegment,
+  renderFullMovie,
+  buildPageUrl,
+  isServerReachable,
+  checkFfmpeg,
+  getRenderEncoderById,
+  buildImageSequenceEncodeCommand,
+  END_PADDING_MS,
+};

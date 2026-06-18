@@ -1,0 +1,78 @@
+[
+  {
+    "id": "prores_4444",
+    "label": "Apple ProRes 4444",
+    "description": "高兼容的专业中间编码，10-bit 4:4:4:4 Alpha，适合后期软件。",
+    "containerLabel": "QuickTime MOV",
+    "extension": "mov",
+    "outputName": "QuickTime Video",
+    "ffmpegVideoCodec": "prores_ks",
+    "ffmpegArgs": [
+      "-profile:v",
+      "4444",
+      "-pix_fmt",
+      "yuva444p10le",
+      "-alpha_bits",
+      "16"
+    ]
+  },
+  {
+    "id": "qtrle_alpha",
+    "label": "QuickTime Animation (QTRLE) Alpha",
+    "description": "经典 MOV Alpha 中间编码，编辑软件兼容性高，但编码器本身不支持多线程，CPU 利用率通常偏低。",
+    "containerLabel": "QuickTime MOV",
+    "extension": "mov",
+    "outputName": "QuickTime Video",
+    "ffmpegVideoCodec": "qtrle",
+    "ffmpegArgs": [
+      "-pix_fmt",
+      "argb"
+    ]
+  },
+  {
+    "id": "ffv1_alpha",
+    "label": "FFV1 Alpha",
+    "description": "无损 Alpha 编码，支持多线程 slice 编码，通常比 QTRLE 更能利用多核 CPU。",
+    "containerLabel": "Matroska MKV",
+    "extension": "mkv",
+    "outputName": "Matroska Video",
+    "ffmpegVideoCodec": "ffv1",
+    "ffmpegArgs": [
+      "-pix_fmt",
+      "bgra",
+      "-level",
+      "3",
+      "-g",
+      "1",
+      "-coder",
+      "1",
+      "-context",
+      "1",
+      "-slicecrc",
+      "0",
+      "-threads",
+      "0"
+    ]
+  },
+  {
+    "id": "vp9_alpha_webm",
+    "label": "WebM VP9 Alpha",
+    "description": "体积更小的交付格式，保留透明通道，适合 Web 和实时叠加场景。",
+    "containerLabel": "WebM",
+    "extension": "webm",
+    "outputName": "WebM Video",
+    "ffmpegVideoCodec": "libvpx-vp9",
+    "ffmpegArgs": [
+      "-pix_fmt",
+      "yuva420p",
+      "-lossless",
+      "1",
+      "-deadline",
+      "good",
+      "-cpu-used",
+      "2",
+      "-row-mt",
+      "1"
+    ]
+  }
+]

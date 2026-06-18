@@ -24,6 +24,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn, execSync } = require("child_process");
 const os = require("os");
+const { getRenderEncoderById, buildImageSequenceEncodeCommand, END_PADDING_MS } = require("./render-core.js");
 
 // ─────────────────────────────────────────
 // CLI 参数解析
@@ -44,6 +45,7 @@ const WIDTH          = parseInt(args.width, 10) || 1920;
 const HEIGHT         = parseInt(args.height, 10) || 1080;
 const FPS            = parseInt(args.fps, 10) || 30;
 const OUTPUT         = args.output || "output.mov";
+const ENCODER_ID     = args.encoder || "prores_4444";
 const TTML_PATH      = args.ttml || "./assets/test.ttml";
 const VISIBLE_LINES  = parseInt(args["visible-lines"], 10) || 3;
 const ALIGN_POSITION = args["align-position"] !== undefined ? parseFloat(args["align-position"]) : 0.5;
@@ -64,6 +66,7 @@ const SHADOW_OPACITY = parseFloat(args["shadow-opacity"]) || 0.7;
 const SERVER_PORT    = parseInt(args["server-port"], 10) || 3000;
 const SERVER_HOST    = args["server-host"] || "http://localhost";
 const SERVER_URL     = `${SERVER_HOST}:${SERVER_PORT}`;
+const ENCODER        = getRenderEncoderById(ENCODER_ID);
 
 const MS_PER_FRAME   = 1000 / FPS;
 const PREROLL_MS     = 0;
@@ -130,6 +133,7 @@ function parseLastTtmlTimestampMs(raw, attrName) {
 
 async function runOrchestrator() {
   logEvent(`[orchestrator] 启动，并发度=${CONCURRENCY}，overlap=${OVERLAP_MS}ms`);
+  logEvent(`[orchestrator] 编码器=${ENCODER.label}，容器=.${ENCODER.extension}`);
   logEvent(`[orchestrator] 输出目录 ${JOB_TEMP_DIR}`);
 
   // ── 1. 解析 TTML ──
@@ -142,7 +146,7 @@ async function runOrchestrator() {
   const lyricStartTime = parseTtmlTimestampMs(raw, "p", "begin") ?? 0;
   const globalStartMs = 0;
   const defaultWarmupStartMs = Math.min(lyricStartTime - 10000, -10000);
-  const durationMs = lastEndMs - globalStartMs;
+  const durationMs = (lastEndMs + END_PADDING_MS) - globalStartMs;
   const totalGlobalFrames = Math.ceil(durationMs / MS_PER_FRAME);
 
   logEvent(`[orchestrator] 歌词时长 ${(durationMs/1000).toFixed(1)}s，总帧数 ${totalGlobalFrames}`);
@@ -266,6 +270,7 @@ async function runOrchestrator() {
         `--segment-temp-dir=${seg.tempDir}`,
         `--segment-video-path=${seg.videoPath}`,
         `--width=${WIDTH}`, `--height=${HEIGHT}`, `--fps=${FPS}`, `--output=${OUTPUT}`,
+        `--encoder=${ENCODER.id}`,
         `--ttml=${TTML_PATH}`, `--visible-lines=${VISIBLE_LINES}`, `--align-position=${ALIGN_POSITION}`,
         `--server-port=${SERVER_PORT}`, `--server-host=${SERVER_HOST}`,
         ...(ORIG_FONT_FAMILY ? [`--orig-font-family=${ORIG_FONT_FAMILY}`] : []),
@@ -355,7 +360,7 @@ async function runOrchestrator() {
   logEvent(`[orchestrator] 所有 worker 已退出`);
 
   // ── 6. 串行编码各段 ProRes（避免多进程并发编码卡死/内存爆炸） ──
-  logEvent(`[orchestrator] 所有段截图完成，开始串行编码 ProRes...`);
+  logEvent(`[orchestrator] 所有段截图完成，开始串行编码 ${ENCODER.label}...`);
   reportProgress({ type: "phase", phase: "encoding" });
 
   const sortedSegmentsForFinalEncode = segments.slice().sort((a, b) => a.segmentIndex - b.segmentIndex);
@@ -379,8 +384,12 @@ async function runOrchestrator() {
   reportProgress({ type: "phase", phase: "encoding" });
   try {
     execSync(
-      `ffmpeg -framerate ${FPS} -i "${finalFramesDir}/frame_%06d.png" ` +
-      `-c:v prores_ks -profile:v 4444 -pix_fmt yuva444p10le -y "${OUTPUT}"`,
+      buildImageSequenceEncodeCommand({
+        fps: FPS,
+        inputPattern: `${finalFramesDir}/frame_%06d.png`,
+        output: OUTPUT,
+        encoder: ENCODER,
+      }),
       { stdio: "inherit" }
     );
     logEvent(`[orchestrator] Completed: ${OUTPUT}`);
@@ -473,6 +482,7 @@ async function runWorker() {
   const config = {
     width: WIDTH, height: HEIGHT, fps: FPS,
     ttmlPath: TTML_PATH, visibleLines: VISIBLE_LINES, alignPosition: ALIGN_POSITION,
+    encoder: ENCODER.id,
     origFontFamily: ORIG_FONT_FAMILY, transFontFamily: TRANS_FONT_FAMILY,
     origFontSize: ORIG_FONT_SIZE, transFontSize: TRANS_FONT_SIZE,
     origFontWeight: ORIG_FONT_WEIGHT, transFontWeight: TRANS_FONT_WEIGHT,
@@ -503,6 +513,7 @@ async function runSingle() {
   const config = {
     width: WIDTH, height: HEIGHT, fps: FPS,
     output: OUTPUT, ttmlPath: TTML_PATH, visibleLines: VISIBLE_LINES, alignPosition: ALIGN_POSITION,
+    encoder: ENCODER.id,
     origFontFamily: ORIG_FONT_FAMILY, transFontFamily: TRANS_FONT_FAMILY,
     origFontSize: ORIG_FONT_SIZE, transFontSize: TRANS_FONT_SIZE,
     origFontWeight: ORIG_FONT_WEIGHT, transFontWeight: TRANS_FONT_WEIGHT,

@@ -42,10 +42,12 @@ export function Sidebar() {
   const width = useRenderParamsStore((s) => s.width);
   const height = useRenderParamsStore((s) => s.height);
   const fps = useRenderParamsStore((s) => s.fps);
+  const encoder = useRenderParamsStore((s) => s.encoder);
   const outputPath = useRenderParamsStore((s) => s.outputPath);
   const setWidth = useRenderParamsStore((s) => s.setWidth);
   const setHeight = useRenderParamsStore((s) => s.setHeight);
   const setFps = useRenderParamsStore((s) => s.setFps);
+  const setEncoder = useRenderParamsStore((s) => s.setEncoder);
   const setOutputPath = useRenderParamsStore((s) => s.setOutputPath);
 
   return (
@@ -105,9 +107,9 @@ export function Sidebar() {
         <section className="space-y-3">
           <h3 className="section-title">Output</h3>
           <OutputSettings
-            width={width} height={height} fps={fps} outputPath={outputPath}
+            width={width} height={height} fps={fps} encoder={encoder} outputPath={outputPath}
             onWidthChange={setWidth} onHeightChange={setHeight}
-            onFpsChange={setFps} onOutputPathChange={setOutputPath}
+            onFpsChange={setFps} onEncoderChange={setEncoder} onOutputPathChange={setOutputPath}
           />
         </section>
       </div>

@@ -11,6 +11,8 @@ files:
   - dist/renderer/**/*
   - index.js
   - render.js
+  - render-core.js
+  - render-encoders.json
   - index.html
   - assets/**/*
   - shims/**/*

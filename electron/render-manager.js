@@ -1,6 +1,7 @@
 const { spawn, execSync } = require('child_process');
 const path = require('path');
 const fs = require('fs');
+const { DEFAULT_RENDER_ENCODER_ID, getRenderEncoderById, replaceOutputExtension } = require('./render-encoders');
 
 let renderProcess = null;
 
@@ -186,7 +187,9 @@ function handleRenderEvent(evt, eventSender) {
 function startRender(params, eventSender) {
   return new Promise((resolve, reject) => {
     resetState();
-    state.outputPath = params.outputPath || '';
+    const encoder = getRenderEncoderById(params.encoder || DEFAULT_RENDER_ENCODER_ID);
+    const normalizedOutputPath = replaceOutputExtension(params.outputPath || '', encoder.extension);
+    state.outputPath = normalizedOutputPath;
 
     const renderPath = path.join(__dirname, '..', 'render.js');
     const args = [
@@ -195,7 +198,8 @@ function startRender(params, eventSender) {
       `--width=${params.width}`,
       `--height=${params.height}`,
       `--fps=${params.fps}`,
-      `--output=${params.outputPath}`,
+      `--output=${normalizedOutputPath}`,
+      `--encoder=${encoder.id}`,
       `--ttml=${params.ttmlPath}`,
       `--visible-lines=${params.visibleLines}`,
       `--align-position=${params.alignPosition}`,
@@ -284,7 +288,7 @@ function startRender(params, eventSender) {
       renderProcess = null;
       if (code === 0) {
         state.phase = 'done';
-        eventSender('render:complete', { outputPath: params.outputPath });
+        eventSender('render:complete', { outputPath: normalizedOutputPath });
         resolve({ success: true });
       } else {
         state.phase = 'error';

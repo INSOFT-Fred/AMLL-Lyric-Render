@@ -198,6 +198,7 @@
     const visibleLines         = parseInt(urlParams.get("visibleLines"), 10) || 3;
     const ttmlQueryPath        = urlParams.get("ttmlPath") || "";
     const alignPosition        = parseFloat(urlParams.get("alignPosition")) || 0.5;
+    const tailHoldMs           = parseInt(urlParams.get("tailHoldMs"), 10) || 3000;
 
     // ======== DOM 引用 ========
     const errorEl = document.getElementById("error-overlay");
@@ -770,7 +771,7 @@
           if (!autoPlayPaused) {
             var elapsed = performance.now() - realStart;
             var t = startTime + elapsed;
-            if (t > endTime + 2000) {
+            if (t > endTime + tailHoldMs) {
               realStart = performance.now();
               t = startTime;
             }

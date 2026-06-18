@@ -4,5 +4,9 @@ release/
 frames_cache/
 temp/
 *.mov
+*.webm
+*.mkv
+*.mp4
 .vite/
 assets/
+.claude/worktrees/
