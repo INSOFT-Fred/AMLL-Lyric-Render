@@ -66,6 +66,32 @@ function isServerReachable(urlString) {
   });
 }
 
+function parseTtmlClockMs(value) {
+  const parts = String(value || "").trim().match(/^(\d+):(\d{2})(?::(\d{2}))?\.(\d+)$/);
+  if (!parts) return null;
+  const hasHours = parts[3] !== undefined;
+  const hours = hasHours ? parseInt(parts[1], 10) : 0;
+  const minutes = hasHours ? parseInt(parts[2], 10) : parseInt(parts[1], 10);
+  const seconds = hasHours ? parseInt(parts[3], 10) : parseInt(parts[2], 10);
+  const milliseconds = parseInt(parts[4].padEnd(3, "0").slice(0, 3), 10);
+  return hours * 3600000 + minutes * 60000 + seconds * 1000 + milliseconds;
+}
+
+function parseTtmlTimestampMs(raw, tagName, attrName) {
+  const pattern = new RegExp(`<${tagName}\\b[^>]*${attrName}="([^"]+)"`, "i");
+  const match = raw.match(pattern);
+  return match ? parseTtmlClockMs(match[1]) : null;
+}
+
+function parseLastTtmlTimestampMs(raw, attrName) {
+  const matches = [...raw.matchAll(new RegExp(`${attrName}="([^"]+)"`, "g"))];
+  for (let i = matches.length - 1; i >= 0; i--) {
+    const parsed = parseTtmlClockMs(matches[i][1]);
+    if (parsed !== null) return parsed;
+  }
+  return null;
+}
+
 // ─────────────────────────────────────────
 // 页面 URL 构造
 // ─────────────────────────────────────────
@@ -78,6 +104,11 @@ function buildPageUrl(config) {
   const params = new URLSearchParams();
   params.set("visibleLines", String(config.visibleLines));
   params.set("ttmlPath", config.ttmlPath);
+  if (typeof config.alignPosition === "number" && Number.isFinite(config.alignPosition)) {
+    params.set("alignPosition", String(config.alignPosition));
+  }
+  if (config.origFontFamily)    params.set("origFontFamily", config.origFontFamily);
+  if (config.transFontFamily)   params.set("transFontFamily", config.transFontFamily);
   if (config.origFontSize)      params.set("origFontSize", config.origFontSize);
   if (config.transFontSize)     params.set("transFontSize", config.transFontSize);
   if (config.origFontWeight)    params.set("origFontWeight", config.origFontWeight);
@@ -113,7 +144,7 @@ function buildPageUrl(config) {
  *     outputStartMs,              - 本段正式输出的起始时间（ms）
  *     renderStartMs,              - 本段内部推进的起始时间（ms，可能早于 outputStartMs）
  *     lyricStartTime,             - 歌词第一行开始时间（ms）
- *     globalStartMs,              - 全片逻辑起点 = lyricStartTime - PREROLL_MS
+ *     globalStartMs,              - 全片逻辑起点（与 TTML 绝对时间轴一致）
  *     msPerFrame,                 - 每帧毫秒数
  *     prerollMs,                  - 预卷毫秒数
  *     totalGlobalFrames,          - 全片总帧数（用于进度百分比）
@@ -130,7 +161,7 @@ async function renderSegment(config, segment) {
   } = config;
   const {
     segmentIndex, outputStartFrame, outputEndFrameExclusive,
-    outputStartMs, renderStartMs, lyricStartTime, globalStartMs,
+    outputStartMs, renderStartMs, warmupStartMs, lyricStartTime, globalStartMs,
     msPerFrame, prerollMs, totalGlobalFrames, tempDir, videoPath,
   } = segment;
 
@@ -141,6 +172,7 @@ async function renderSegment(config, segment) {
     type: "worker-started",
     workerId: process.env.__WORKER_ID__,
     segmentIndex,
+    warmupStartMs,
     renderStartMs,
     outputStartMs,
     outputStartFrame,
@@ -200,14 +232,17 @@ async function renderSegment(config, segment) {
     // ── 暂停 auto-play ──
     await page.evaluate(() => window.__amllPauseAutoPlay());
 
-    // ── Warmup：强制弹簧跳到 renderStartMs 的稳定位置 ──
-    logEvent(`[render] 段${segmentIndex} 预热至 ${renderStartMs}ms...`);
-    await page.evaluate(async (t, d) => { await window.__amllWarmup(t, d); }, renderStartMs, msPerFrame);
+    // ── Warmup：从与单线程一致的早期基线进入，再顺序推进到分段起点 ──
+    logEvent(`[render] 段${segmentIndex} 预热至 ${warmupStartMs}ms，并顺序推进到分段起点...`);
+    await page.evaluate(async (t, d) => { await window.__amllWarmup(t, d); }, warmupStartMs, msPerFrame);
 
     // ── 逐帧推进（overlap 区间只推进不截图） ──
     logEvent(`[render] 段${segmentIndex} 开始推进 ${frameCount} 帧 [${outputStartFrame}, ${outputEndFrameExclusive})...`);
 
-    const renderStartFrame = Math.round((renderStartMs - globalStartMs) / msPerFrame);
+    const renderStartFrame = Math.max(
+      0,
+      Math.round((renderStartMs - globalStartMs) / msPerFrame)
+    );
     const totalLocalFrames = outputEndFrameExclusive - renderStartFrame;
     const startWall = Date.now();
     let totalRenderMs = 0, totalShotMs = 0, framesRendered = 0;
@@ -262,6 +297,12 @@ async function renderSegment(config, segment) {
             eta: parseInt(eta, 10),
           });
         }
+      } else if (globalFrame < outputStartFrame) {
+        // Chromium 的截图会强制完成一次布局/绘制。overlap 区间如果只推进
+        // requestAnimationFrame 而不截图，AMLL 的 DOM/WebAnimation 状态在
+        // worker 首帧附近会与完整单段渲染有轻微漂移，间奏中尤其明显。
+        // 这里丢弃截图结果，只保留相同的绘制路径，避免片段交界跳变。
+        await page.screenshot({ omitBackground: true, type: "png" });
       }
     }
 
@@ -296,12 +337,13 @@ async function renderSegment(config, segment) {
 async function renderFullMovie(config) {
   const {
     width, height, fps, output, ttmlPath, visibleLines,
+    alignPosition, origFontFamily, transFontFamily,
     origFontSize, transFontSize, origFontWeight, transFontWeight,
     stroke, shadow, serverPort, serverUrl, logEvent, reportProgress,
   } = config;
 
   const MS_PER_FRAME = 1000 / fps;
-  const PREROLL_MS = 1000;
+  const PREROLL_MS = 0;
 
   const raw = fs.readFileSync(path.resolve(__dirname, ttmlPath), "utf-8");
   const matches = [...raw.matchAll(/end="(\d+):(\d+)\.(\d+)"/g)];
@@ -309,31 +351,34 @@ async function renderFullMovie(config) {
   const last = matches[matches.length - 1];
   const mm = parseInt(last[1], 10), ss = parseInt(last[2], 10);
   const mmm = parseInt(last[3].padEnd(3, "0"), 10);
-  const durationMs = mm * 60000 + ss * 1000 + mmm + 2000;
+  const durationMs = mm * 60000 + ss * 1000 + mmm;
   const preRollFrames = Math.round(PREROLL_MS / MS_PER_FRAME);
   const totalFrames = Math.ceil(durationMs / MS_PER_FRAME) + preRollFrames;
   const lyricStartTime = 0; // AMLL 内部会覆盖
-  const globalStartMs = -PREROLL_MS;
+  const globalStartMs = 0;
 
   const tempDir = path.join(__dirname, "frames_cache");
   if (fs.existsSync(tempDir)) fs.rmSync(tempDir, { recursive: true });
   fs.mkdirSync(tempDir, { recursive: true });
+  let serverProc = null;
+  let ownsServer = false;
 
   // 启动浏览器
   if (!await isServerReachable(serverUrl)) {
     logEvent(`[render] 启动本地服务器...`);
-    const proc = spawn(process.execPath, [path.join(__dirname, "index.js"), `--port=${serverPort}`, `--ttml=${ttmlPath}`], {
+    serverProc = spawn(process.execPath, [path.join(__dirname, "index.js"), `--port=${serverPort}`, `--ttml=${ttmlPath}`], {
       cwd: __dirname, stdio: ["ignore", "pipe", "pipe"],
     });
+    ownsServer = true;
     await new Promise((resolve, reject) => {
       let ready = false;
       const onData = (data) => {
         if (!ready && data.toString().includes("本地服务器已启动")) { ready = true; resolve(); }
       };
-      proc.stdout.on("data", onData);
-      proc.stderr.on("data", onData);
-      proc.on("error", reject);
-      proc.on("exit", (code) => { if (!ready) reject(new Error("服务器退出 " + code)); });
+      serverProc.stdout.on("data", onData);
+      serverProc.stderr.on("data", onData);
+      serverProc.on("error", reject);
+      serverProc.on("exit", (code) => { if (!ready) reject(new Error("服务器退出 " + code)); });
       setTimeout(() => reject(new Error("服务器启动超时")), 10000);
     });
   }
@@ -366,7 +411,7 @@ async function renderFullMovie(config) {
   for (let i = 0; i < totalFrames; i++) {
     const done = i + 1;
     const framePath = `${tempDir}/frame_${String(i).padStart(6, "0")}.png`;
-    const targetTime = lyricStart - PREROLL_MS + i * MS_PER_FRAME;
+    const targetTime = globalStartMs + i * MS_PER_FRAME;
 
     const t0 = Date.now();
     await page.evaluate((t, d) => {
@@ -416,6 +461,76 @@ async function renderFullMovie(config) {
 
   try { fs.rmSync(tempDir, { recursive: true }); } catch (_) {}
   logEvent(`[render] 完成！→ ${output}`);
+}
+
+// Keep single-thread rendering on the exact same frame stepping path as workers.
+// This makes frame-by-frame comparisons meaningful and removes single/parallel drift.
+async function renderFullMovie(config) {
+  const { fps, output, ttmlPath, logEvent, reportProgress } = config;
+  const msPerFrame = 1000 / fps;
+  const prerollMs = 0;
+
+  const raw = fs.readFileSync(path.resolve(__dirname, ttmlPath), "utf-8");
+  const lastEndMs = parseLastTtmlTimestampMs(raw, "end");
+  if (lastEndMs === null) throw new Error("TTML parse failed: missing end timestamp");
+
+  const lyricStartTime = parseTtmlTimestampMs(raw, "p", "begin") ?? 0;
+  const globalStartMs = 0;
+  const totalFrames = Math.ceil((lastEndMs - globalStartMs) / msPerFrame);
+  const tempDir = path.join(__dirname, "frames_cache");
+
+  if (fs.existsSync(tempDir)) fs.rmSync(tempDir, { recursive: true, force: true });
+  fs.mkdirSync(tempDir, { recursive: true });
+
+  await renderSegment(
+    {
+      ...config,
+      reportProgress: (payload) => {
+        if (payload && payload.type === "worker-progress") {
+          reportProgress({
+            type: "overall-progress",
+            currentFrames: payload.localFrames,
+            totalFrames: payload.localTotal,
+            percent: payload.percent,
+            elapsed: payload.elapsed,
+            eta: payload.eta,
+          });
+          return;
+        }
+        reportProgress(payload);
+      },
+    },
+    {
+      segmentIndex: 0,
+      outputStartFrame: 0,
+      outputEndFrameExclusive: totalFrames,
+      outputStartMs: globalStartMs,
+      renderStartMs: globalStartMs,
+      warmupStartMs: Math.min(lyricStartTime - 10000, -10000),
+      lyricStartTime,
+      globalStartMs,
+      msPerFrame,
+      prerollMs,
+      totalGlobalFrames: totalFrames,
+      tempDir,
+      videoPath: output,
+    }
+  );
+
+  if (!checkFfmpeg()) {
+    logEvent(`[render] ffmpeg not found; PNG frames kept at ${tempDir}`);
+    process.exit(1);
+  }
+
+  logEvent(`[render] ffmpeg encode (ProRes 4444 + Alpha)...`);
+  execSync(
+    `ffmpeg -framerate ${fps} -i "${tempDir}/frame_%06d.png" ` +
+    `-c:v prores_ks -profile:v 4444 -pix_fmt yuva444p10le -y "${output}"`,
+    { stdio: "inherit" }
+  );
+
+  try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch (_) {}
+  logEvent(`[render] Completed: ${output}`);
 }
 
 module.exports = { renderSegment, renderFullMovie, buildPageUrl, isServerReachable, checkFfmpeg };

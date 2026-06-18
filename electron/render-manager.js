@@ -198,6 +198,7 @@ function startRender(params, eventSender) {
       `--output=${params.outputPath}`,
       `--ttml=${params.ttmlPath}`,
       `--visible-lines=${params.visibleLines}`,
+      `--align-position=${params.alignPosition}`,
       `--server-port=${params.serverPort}`,
       `--server-host=${params.serverHost}`,
     ];
@@ -207,6 +208,8 @@ function startRender(params, eventSender) {
       if (params.overlapMs)   args.push(`--overlap-ms=${params.overlapMs}`);
     }
 
+    if (params.origFontFamily)  args.push(`--orig-font-family=${params.origFontFamily}`);
+    if (params.transFontFamily) args.push(`--trans-font-family=${params.transFontFamily}`);
     if (params.origFontSize)    args.push(`--orig-font-size=${params.origFontSize}`);
     if (params.transFontSize)   args.push(`--trans-font-size=${params.transFontSize}`);
     if (params.origFontWeight)  args.push(`--orig-font-weight=${params.origFontWeight}`);

@@ -47,10 +47,10 @@ const defaults: RenderParams = {
   ttmlPath: './assets/test.ttml',
   visibleLines: 3,
   alignPosition: 0.5,
-  origFontFamily: 'AMLL-Orig',
+  origFontFamily: 'orig-font.otf',
   origFontSize: '',
   origFontWeight: 'normal',
-  transFontFamily: 'AMLL-Trans',
+  transFontFamily: 'trans-font.ttf',
   transFontSize: '',
   transFontWeight: 'normal',
   stroke: { enabled: false, color: '#000000', width: 3 },
@@ -64,7 +64,7 @@ const defaults: RenderParams = {
   // 并行渲染选项
   parallel: false,
   concurrency: navigator.hardwareConcurrency || 4,
-  overlapMs: 3000,
+  overlapMs: 5000,
 };
 
 const initialState: RenderParamsState = {

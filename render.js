@@ -37,7 +37,7 @@ process.argv.slice(2).forEach((a) => {
 
 const MODE           = args.mode || "single";
 const CONCURRENCY    = parseInt(args.concurrency, 10) || os.cpus().length;
-const OVERLAP_MS     = parseInt(args["overlap-ms"]) || 3000;
+const OVERLAP_MS     = parseInt(args["overlap-ms"]) || 5000;
 
 // 标准渲染参数（兼容原有）
 const WIDTH          = parseInt(args.width, 10) || 1920;
@@ -46,6 +46,9 @@ const FPS            = parseInt(args.fps, 10) || 30;
 const OUTPUT         = args.output || "output.mov";
 const TTML_PATH      = args.ttml || "./assets/test.ttml";
 const VISIBLE_LINES  = parseInt(args["visible-lines"], 10) || 3;
+const ALIGN_POSITION = args["align-position"] !== undefined ? parseFloat(args["align-position"]) : 0.5;
+const ORIG_FONT_FAMILY = args["orig-font-family"] || "";
+const TRANS_FONT_FAMILY = args["trans-font-family"] || "";
 const ORIG_FONT_SIZE = args["orig-font-size"] || "";
 const TRANS_FONT_SIZE = args["trans-font-size"] || "";
 const ORIG_FONT_WEIGHT = args["orig-font-weight"] || "";
@@ -63,7 +66,7 @@ const SERVER_HOST    = args["server-host"] || "http://localhost";
 const SERVER_URL     = `${SERVER_HOST}:${SERVER_PORT}`;
 
 const MS_PER_FRAME   = 1000 / FPS;
-const PREROLL_MS     = 1000;
+const PREROLL_MS     = 0;
 const JOB_TEMP_DIR   = path.resolve(__dirname, "temp", `render-job-${Date.now()}`).replace(/\\/g, "/");
 
 // Worker 模式下需要的额外参数
@@ -73,6 +76,7 @@ const SEGMENT_TOTAL   = parseInt(args["segment-total"], 10) || 1;
 const SEGMENT_OUTPUT_START = parseInt(args["segment-output-start"], 10) || 0;
 const SEGMENT_OUTPUT_END   = parseInt(args["segment-output-end"], 10) || 0;
 const SEGMENT_RENDER_START = parseInt(args["segment-render-start"], 10) || 0;
+const SEGMENT_WARMUP_START = parseInt(args["segment-warmup-start"], 10) || 0;
 const SEGMENT_GLOBAL_START = parseInt(args["segment-global-start"], 10) || 0;
 const SEGMENT_LYRIC_START  = parseInt(args["segment-lyric-start"], 10) || 0;
 const SEGMENT_TEMP_DIR        = args["segment-temp-dir"] || "";
@@ -94,6 +98,32 @@ function reportProgress(payload) {
   logEvent(`[render-event] ${JSON.stringify(payload)}`);
 }
 
+function parseTtmlClockMs(value) {
+  const parts = String(value || "").trim().match(/^(\d+):(\d{2})(?::(\d{2}))?\.(\d+)$/);
+  if (!parts) return null;
+  const hasHours = parts[3] !== undefined;
+  const hours = hasHours ? parseInt(parts[1], 10) : 0;
+  const minutes = hasHours ? parseInt(parts[2], 10) : parseInt(parts[1], 10);
+  const seconds = hasHours ? parseInt(parts[3], 10) : parseInt(parts[2], 10);
+  const milliseconds = parseInt(parts[4].padEnd(3, "0").slice(0, 3), 10);
+  return hours * 3600000 + minutes * 60000 + seconds * 1000 + milliseconds;
+}
+
+function parseTtmlTimestampMs(raw, tagName, attrName) {
+  const pattern = new RegExp(`<${tagName}\\b[^>]*${attrName}="([^"]+)"`, "i");
+  const match = raw.match(pattern);
+  return match ? parseTtmlClockMs(match[1]) : null;
+}
+
+function parseLastTtmlTimestampMs(raw, attrName) {
+  const matches = [...raw.matchAll(new RegExp(`${attrName}="([^"]+)"`, "g"))];
+  for (let i = matches.length - 1; i >= 0; i--) {
+    const parsed = parseTtmlClockMs(matches[i][1]);
+    if (parsed !== null) return parsed;
+  }
+  return null;
+}
+
 // ─────────────────────────────────────────
 // Orchestrator 模式
 // ─────────────────────────────────────────
@@ -104,19 +134,16 @@ async function runOrchestrator() {
 
   // ── 1. 解析 TTML ──
   const raw = fs.readFileSync(path.resolve(__dirname, TTML_PATH), "utf-8");
-  const matches = [...raw.matchAll(/end="(\d+):(\d+)\.(\d+)"/g)];
-  if (!matches.length) {
+  const lastEndMs = parseLastTtmlTimestampMs(raw, "end");
+  if (lastEndMs === null) {
     console.error(`[orchestrator] TTML 解析失败`);
     process.exit(1);
   }
-  const last = matches[matches.length - 1];
-  const mm = parseInt(last[1], 10), ss = parseInt(last[2], 10);
-  const mmm = parseInt(last[3].padEnd(3, "0"), 10);
-  const durationMs = mm * 60000 + ss * 1000 + mmm + 2000;
-  const lyricStartTime = 0; // AMLL 内部确定
-  const globalStartMs = -PREROLL_MS;
-  const preRollFrames = Math.round(PREROLL_MS / MS_PER_FRAME);
-  const totalGlobalFrames = Math.ceil(durationMs / MS_PER_FRAME) + preRollFrames;
+  const lyricStartTime = parseTtmlTimestampMs(raw, "p", "begin") ?? 0;
+  const globalStartMs = 0;
+  const defaultWarmupStartMs = Math.min(lyricStartTime - 10000, -10000);
+  const durationMs = lastEndMs - globalStartMs;
+  const totalGlobalFrames = Math.ceil(durationMs / MS_PER_FRAME);
 
   logEvent(`[orchestrator] 歌词时长 ${(durationMs/1000).toFixed(1)}s，总帧数 ${totalGlobalFrames}`);
 
@@ -131,6 +158,7 @@ async function runOrchestrator() {
     const outputStartMs = globalStartMs + outputStartFrame * MS_PER_FRAME;
     const outputEndMsExclusive = globalStartMs + outputEndFrameExclusive * MS_PER_FRAME;
     const renderStartMs = Math.max(globalStartMs, outputStartMs - OVERLAP_MS);
+    const warmupStartMs = Math.min(defaultWarmupStartMs, renderStartMs);
     const renderStartFrame = Math.round((renderStartMs - globalStartMs) / MS_PER_FRAME);
     const frameCount = outputEndFrameExclusive - outputStartFrame;
     const tempDir = `${JOB_TEMP_DIR}/segment-${String(i).padStart(3, "0")}`;
@@ -142,6 +170,7 @@ async function runOrchestrator() {
       outputEndFrameExclusive,
       outputStartMs,
       outputEndMsExclusive,
+      warmupStartMs,
       renderStartMs,
       renderStartFrame,
       frameCount,
@@ -193,6 +222,7 @@ async function runOrchestrator() {
   }
 
   // ── 4. 启动 Worker ──
+  try {
   const abortFlag = { value: false };
   const activeWorkers = new Map(); // pid -> segmentIndex
   let completedCount = 0;
@@ -229,16 +259,21 @@ async function runOrchestrator() {
         `--segment-output-start=${seg.outputStartFrame}`,
         `--segment-output-end=${seg.outputEndFrameExclusive}`,
         `--segment-render-start=${seg.renderStartMs}`,
+        `--segment-warmup-start=${seg.warmupStartMs}`,
         `--segment-global-start=${globalStartMs}`,
         `--segment-lyric-start=${lyricStartTime}`,
         `--segment-total-frames=${totalGlobalFrames}`,
         `--segment-temp-dir=${seg.tempDir}`,
         `--segment-video-path=${seg.videoPath}`,
         `--width=${WIDTH}`, `--height=${HEIGHT}`, `--fps=${FPS}`, `--output=${OUTPUT}`,
-        `--ttml=${TTML_PATH}`, `--visible-lines=${VISIBLE_LINES}`,
+        `--ttml=${TTML_PATH}`, `--visible-lines=${VISIBLE_LINES}`, `--align-position=${ALIGN_POSITION}`,
         `--server-port=${SERVER_PORT}`, `--server-host=${SERVER_HOST}`,
+        ...(ORIG_FONT_FAMILY ? [`--orig-font-family=${ORIG_FONT_FAMILY}`] : []),
+        ...(TRANS_FONT_FAMILY ? [`--trans-font-family=${TRANS_FONT_FAMILY}`] : []),
         ...(ORIG_FONT_SIZE ? [`--orig-font-size=${ORIG_FONT_SIZE}`] : []),
         ...(TRANS_FONT_SIZE ? [`--trans-font-size=${TRANS_FONT_SIZE}`] : []),
+        ...(ORIG_FONT_WEIGHT ? [`--orig-font-weight=${ORIG_FONT_WEIGHT}`] : []),
+        ...(TRANS_FONT_WEIGHT ? [`--trans-font-weight=${TRANS_FONT_WEIGHT}`] : []),
         ...(STROKE_ENABLED ? [`--stroke-enabled=1`, `--stroke-color=${STROKE_COLOR}`, `--stroke-width=${STROKE_WIDTH}`] : []),
         ...(SHADOW_ENABLED ? [`--shadow-enabled=1`, `--shadow-offset-x=${SHADOW_OFFSET_X}`, `--shadow-offset-y=${SHADOW_OFFSET_Y}`, `--shadow-blur=${SHADOW_BLUR}`, `--shadow-opacity=${SHADOW_OPACITY}`] : []),
       ], {
@@ -297,8 +332,8 @@ async function runOrchestrator() {
           type: "worker-progress",
           workerId: evt.workerId,
           segmentIndex: evt.segmentIndex,
-          currentFrames: evt.currentFrames,
-          totalFrames: evt.totalFrames,
+          currentFrames: evt.localFrames,
+          totalFrames: evt.localTotal,
           percent: evt.percent,
           elapsed: evt.elapsed,
           eta: evt.eta,
@@ -322,6 +357,41 @@ async function runOrchestrator() {
   // ── 6. 串行编码各段 ProRes（避免多进程并发编码卡死/内存爆炸） ──
   logEvent(`[orchestrator] 所有段截图完成，开始串行编码 ProRes...`);
   reportProgress({ type: "phase", phase: "encoding" });
+
+  const sortedSegmentsForFinalEncode = segments.slice().sort((a, b) => a.segmentIndex - b.segmentIndex);
+  const finalFramesDir = path.join(JOB_TEMP_DIR, "frames");
+  fs.mkdirSync(finalFramesDir, { recursive: true });
+
+  logEvent(`[orchestrator] Assembling ${totalGlobalFrames} PNG frames for one-pass encode...`);
+  reportProgress({ type: "phase", phase: "assembling" });
+  for (const seg of sortedSegmentsForFinalEncode) {
+    const expected = seg.outputEndFrameExclusive - seg.outputStartFrame;
+    for (let i = 0; i < expected; i++) {
+      const src = path.join(seg.tempDir, `frame_${String(i).padStart(6, "0")}.png`);
+      const dst = path.join(finalFramesDir, `frame_${String(seg.outputStartFrame + i).padStart(6, "0")}.png`);
+      if (!fs.existsSync(src)) throw new Error(`Missing rendered frame: ${src}`);
+      fs.copyFileSync(src, dst);
+    }
+    try { fs.rmSync(seg.tempDir, { recursive: true, force: true }); } catch (_) {}
+  }
+
+  logEvent(`[orchestrator] Encoding final movie in one pass...`);
+  reportProgress({ type: "phase", phase: "encoding" });
+  try {
+    execSync(
+      `ffmpeg -framerate ${FPS} -i "${finalFramesDir}/frame_%06d.png" ` +
+      `-c:v prores_ks -profile:v 4444 -pix_fmt yuva444p10le -y "${OUTPUT}"`,
+      { stdio: "inherit" }
+    );
+    logEvent(`[orchestrator] Completed: ${OUTPUT}`);
+  } catch (err) {
+    logEvent(`[orchestrator] final encode failed: ${err.message}`);
+    process.exit(1);
+  }
+
+  try { fs.rmSync(JOB_TEMP_DIR, { recursive: true, force: true }); } catch (_) {}
+  reportProgress({ type: "orchestrator-complete", outputPath: OUTPUT });
+  return;
 
   const sortedSegments = segments.slice().sort((a, b) => a.segmentIndex - b.segmentIndex);
   for (const seg of sortedSegments) {
@@ -368,6 +438,11 @@ async function runOrchestrator() {
   try { fs.rmSync(JOB_TEMP_DIR, { recursive: true }); } catch (_) {}
 
   reportProgress({ type: "orchestrator-complete", outputPath: OUTPUT });
+  } finally {
+    if (orchestratorServer && !orchestratorServer.killed) {
+      try { orchestratorServer.kill(); } catch (_) {}
+    }
+  }
 }
 
 // ─────────────────────────────────────────
@@ -384,6 +459,7 @@ async function runWorker() {
     outputStartFrame: SEGMENT_OUTPUT_START,
     outputEndFrameExclusive: SEGMENT_OUTPUT_END,
     outputStartMs: SEGMENT_GLOBAL_START + SEGMENT_OUTPUT_START * MS_PER_FRAME,
+    warmupStartMs: SEGMENT_WARMUP_START,
     renderStartMs: SEGMENT_RENDER_START,
     lyricStartTime: SEGMENT_LYRIC_START,
     globalStartMs: SEGMENT_GLOBAL_START,
@@ -396,7 +472,8 @@ async function runWorker() {
 
   const config = {
     width: WIDTH, height: HEIGHT, fps: FPS,
-    ttmlPath: TTML_PATH, visibleLines: VISIBLE_LINES,
+    ttmlPath: TTML_PATH, visibleLines: VISIBLE_LINES, alignPosition: ALIGN_POSITION,
+    origFontFamily: ORIG_FONT_FAMILY, transFontFamily: TRANS_FONT_FAMILY,
     origFontSize: ORIG_FONT_SIZE, transFontSize: TRANS_FONT_SIZE,
     origFontWeight: ORIG_FONT_WEIGHT, transFontWeight: TRANS_FONT_WEIGHT,
     stroke: STROKE_ENABLED ? { enabled: true, color: STROKE_COLOR, width: STROKE_WIDTH } : { enabled: false },
@@ -425,7 +502,8 @@ async function runSingle() {
 
   const config = {
     width: WIDTH, height: HEIGHT, fps: FPS,
-    output: OUTPUT, ttmlPath: TTML_PATH, visibleLines: VISIBLE_LINES,
+    output: OUTPUT, ttmlPath: TTML_PATH, visibleLines: VISIBLE_LINES, alignPosition: ALIGN_POSITION,
+    origFontFamily: ORIG_FONT_FAMILY, transFontFamily: TRANS_FONT_FAMILY,
     origFontSize: ORIG_FONT_SIZE, transFontSize: TRANS_FONT_SIZE,
     origFontWeight: ORIG_FONT_WEIGHT, transFontWeight: TRANS_FONT_WEIGHT,
     stroke: STROKE_ENABLED ? { enabled: true, color: STROKE_COLOR, width: STROKE_WIDTH } : { enabled: false },

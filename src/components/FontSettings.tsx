@@ -1,3 +1,5 @@
+import { IPC } from '../lib/ipc-channels';
+
 interface FontSettingsProps {
   label: string;
   fontFamily: string;
@@ -28,17 +30,30 @@ export function FontSettings({
   onSizeChange,
   onWeightChange,
 }: FontSettingsProps) {
+  const handleBrowseFont = async () => {
+    const filePath = await window.electronAPI.invoke(IPC.DIALOG_OPEN, {
+      filters: [{ name: 'Font Files', extensions: ['otf', 'ttf', 'ttc', 'otc', 'woff', 'woff2'] }],
+      defaultPath: './assets',
+    });
+    if (filePath) onFamilyChange(filePath);
+  };
+
   return (
     <div className="space-y-2">
       <label className="text-[11px] font-medium text-zinc-400">{label}</label>
 
-      <input
-        type="text"
-        value={fontFamily}
-        onChange={(e) => onFamilyChange(e.target.value)}
-        placeholder="Font family (e.g. AMLL-Orig)"
-        className="input-field"
-      />
+      <div className="flex gap-1.5">
+        <input
+          type="text"
+          value={fontFamily}
+          onChange={(e) => onFamilyChange(e.target.value)}
+          placeholder="Font file path (e.g. orig-font.otf)"
+          className="input-field flex-1"
+        />
+        <button onClick={handleBrowseFont} className="btn-secondary text-[11px]">
+          Browse
+        </button>
+      </div>
 
       <div className="flex gap-2">
         <input

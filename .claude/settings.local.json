@@ -5,7 +5,9 @@
       "PowerShell(npm *)",
       "PowerShell(npx vite build 2>&1)",
       "PowerShell(npx tsc --noEmit 2>&1)",
-      "Skill(update-config)"
+      "Skill(update-config)",
+      "Bash(git add *)",
+      "Bash(git commit -m ' *)"
     ]
   }
 }

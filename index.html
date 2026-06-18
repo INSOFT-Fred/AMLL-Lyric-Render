@@ -71,6 +71,47 @@
       font-size: 0.7em !important;
     }
 
+    /* AMLL 的逐字渐变遮罩挂在每个词 span 上。部分字体的 descender
+       会超出词 span 的默认 mask/border box，因此只给被遮罩的词本身
+       增加底部绘制余量，并用负 margin 抵消布局高度，避免拉大行距。 */
+    .FmKaba_lyricLine,
+    .FmKaba_lyricBgLine,
+    .FmKaba_lyricDuetLine {
+      contain: layout style !important;
+      overflow: visible !important;
+    }
+
+    .FmKaba_lyricMainLine > span,
+    .FmKaba_lyricMainLine span.FmKaba_emphasizeWrapper,
+    .FmKaba_lyricMainLine span.FmKaba_emphasize {
+      padding-bottom: calc(1em + var(--amll-descender-bleed, 1.25em)) !important;
+      margin-bottom: calc(-1em - var(--amll-descender-bleed, 1.25em)) !important;
+    }
+
+    /* 单行模式仍保留 AMLL 原生间奏占位的高度/滚动动画，但隐藏圆点。 */
+    body[data-visible-lines="1"] .FmKaba_interludeDots > * {
+      opacity: 0 !important;
+    }
+
+    body[data-visible-lines="1"] .FmKaba_interludeDots {
+      box-sizing: content-box;
+      height: max(0px, var(--amll-single-interlude-dot-height, 1.6em)) !important;
+      padding-top: 0 !important;
+      padding-bottom: 0 !important;
+    }
+
+    body[data-visible-lines="1"] .FmKaba_lyricLineWrapper[data-amll-blank-interlude="1"] {
+      opacity: 0 !important;
+      min-height: var(--amll-single-blank-line-height, auto) !important;
+    }
+
+    body[data-visible-lines="1"] .FmKaba_lyricLineWrapper[data-amll-blank-interlude="1"] .FmKaba_lyricLine {
+      color: transparent !important;
+      min-height: var(--amll-single-blank-line-height, auto) !important;
+      text-shadow: none !important;
+      -webkit-text-stroke: 0 transparent !important;
+    }
+
     /* 罗马音隐藏 */
     .FmKaba_lyricLine > :nth-child(3),
     .FmKaba_lyricBgLine > :nth-child(3),
@@ -81,6 +122,7 @@
     /* ---------- 白色文字 ---------- */
     .amll-lyric-player {
       --amll-lp-color: white;
+      --amll-descender-bleed: 1.25em;
     }
 
     /* ---------- 错误浮层 ---------- */
@@ -160,6 +202,7 @@
     // ======== DOM 引用 ========
     const errorEl = document.getElementById("error-overlay");
     const appEl   = document.getElementById("app");
+    document.body.dataset.visibleLines = String(visibleLines);
     function showError(msg) {
       errorEl.textContent = msg;
       errorEl.style.display = "block";
@@ -189,6 +232,240 @@
         return _orig.call(this, keyframes, opts);
       };
     })();
+
+    function cssQuote(value) {
+      return '"' + String(value)
+        .replace(/\\/g, "\\\\")
+        .replace(/"/g, '\\"') + '"';
+    }
+
+    function makeFontSrc(value) {
+      if (/^https?:/i.test(value)) {
+        return "url(" + cssQuote(value) + ")";
+      }
+      return "url(" + cssQuote("/api/font?path=" + encodeURIComponent(value)) + ")";
+    }
+
+    var __amllFontRegistry = Object.create(null);
+    function resolveFontFamily(value) {
+      if (!value) return "";
+      var trimmed = String(value).trim();
+      if (!trimmed) return "";
+      var isPath = /[/\\]/.test(trimmed) || /\.(otf|ttf|woff2?|ttc|otc)$/i.test(trimmed) || /^(file|https?):/i.test(trimmed);
+      if (!isPath) return trimmed;
+
+      if (__amllFontRegistry[trimmed]) return __amllFontRegistry[trimmed].familyName;
+
+      var familyBase = trimmed.replace(/.*[/\\]/, "").replace(/\.[^.]+$/, "") || "font";
+      var familyName = "__amll_dyn_" + familyBase.replace(/[^a-zA-Z0-9_-]/g, "_");
+      var dedupe = 1;
+      while (document.getElementById("__amll-face-" + familyName)) {
+        familyName = "__amll_dyn_" + familyBase.replace(/[^a-zA-Z0-9_-]/g, "_") + "_" + dedupe++;
+      }
+
+      var faceId = "__amll-face-" + familyName;
+      var faceEl = document.createElement("style");
+      faceEl.id = faceId;
+      faceEl.textContent = "@font-face{font-family:" + cssQuote(familyName) + ";src:" + makeFontSrc(trimmed) + ";font-display:block;}";
+      document.head.appendChild(faceEl);
+
+      __amllFontRegistry[trimmed] = { familyName: familyName };
+      return familyName;
+    }
+
+    async function ensureFontsLoaded(families) {
+      if (!document.fonts || !families || !families.length) return;
+      var unique = [];
+      for (var i = 0; i < families.length; i++) {
+        if (families[i] && unique.indexOf(families[i]) === -1) unique.push(families[i]);
+      }
+      await Promise.all(unique.map(function(family) {
+        return document.fonts.load('16px ' + cssQuote(family)).catch(function() {});
+      }));
+      if (document.fonts.ready) {
+        try { await document.fonts.ready; } catch (_) {}
+      }
+    }
+
+    function formatFontFamilyValue(value) {
+      if (!value) return "";
+      return String(value).indexOf(",") === -1 ? cssQuote(value) : String(value);
+    }
+
+    function getDescenderBleedPx(player) {
+      var base = player && player.baseFontSize ? player.baseFontSize : 48;
+      var raw = "";
+      try {
+        raw = getComputedStyle(player.element).getPropertyValue("--amll-descender-bleed").trim();
+      } catch (_) {}
+      var em = parseFloat(raw);
+      if (!Number.isFinite(em)) em = 1.25;
+      return Math.ceil(base * em);
+    }
+
+    function setSingleLineInterludeHeight(player, rowH, blankLineH) {
+      blankLineH = Number.isFinite(blankLineH) && blankLineH > 0 ? blankLineH : rowH;
+      var height = Math.max(0, rowH - (player.baseFontSize || 24) * 0.8);
+      player.element.style.setProperty("--amll-single-interlude-dot-height", height + "px");
+      player.element.style.setProperty("--amll-single-blank-line-height", blankLineH + "px");
+      if (document.body.dataset.visibleLines === "1" && player.layoutState && player.layoutState.interludeDotsSize) {
+        player.layoutState.interludeDotsSize[1] = height;
+      }
+      syncBlankInterludeGroupSizes(player, blankLineH);
+    }
+
+    function createBlankInterludeLine(prevLine, nextLine, index) {
+      var startTime = prevLine ? prevLine.endTime : 0;
+      var endTime = nextLine.startTime;
+      return {
+        startTime: startTime,
+        endTime: endTime,
+        words: [{ startTime: startTime, endTime: endTime, word: " " }],
+        translatedLyric: "",
+        romanLyric: "",
+        isBG: false,
+        isDuet: !!(nextLine && nextLine.isDuet),
+        __amllBlankInterlude: true,
+        __amllBlankInterludeIndex: index
+      };
+    }
+
+    function withSingleLineBlankInterludes(lines) {
+      if (visibleLines !== 1 || !lines || !lines.length) return lines;
+      var result = [];
+      for (var i = 0; i < lines.length; i++) {
+        var line = lines[i];
+        if (i > 0) {
+          var prev = lines[i - 1];
+          var gapStart = prev.endTime;
+          var gapEnd = line.startTime - 250;
+          if (gapEnd - gapStart >= 4000) {
+            result.push(createBlankInterludeLine(prev, line, result.length));
+          }
+        } else if (line.startTime - 250 >= 4000) {
+          result.push(createBlankInterludeLine(null, line, result.length));
+        }
+        result.push(line);
+      }
+      return result;
+    }
+
+    function markBlankInterludeWrappers(player, rowH) {
+      var groups = player.currentLyricGroups || [];
+      for (var i = 0; i < groups.length; i++) {
+        var group = groups[i];
+        var mainLine = group && group.mainLine && group.mainLine.getLine ? group.mainLine.getLine() : null;
+        var wrapper = group && group.element;
+        if (!wrapper && group && group.getElement) wrapper = group.getElement();
+        if (!wrapper) continue;
+        if (mainLine && mainLine.__amllBlankInterlude) {
+          wrapper.dataset.amllBlankInterlude = "1";
+          if (Number.isFinite(rowH) && rowH > 0) wrapper.style.minHeight = rowH + "px";
+        } else {
+          delete wrapper.dataset.amllBlankInterlude;
+          wrapper.style.removeProperty("min-height");
+        }
+      }
+    }
+
+    function syncBlankInterludeGroupSizes(player, rowH) {
+      if (document.body.dataset.visibleLines !== "1" || !Number.isFinite(rowH) || rowH <= 0 || !player.lyricGroupSize) return;
+      var groups = player.currentLyricGroups || [];
+      for (var i = 0; i < groups.length; i++) {
+        var group = groups[i];
+        var mainLine = group && group.mainLine && group.mainLine.getLine ? group.mainLine.getLine() : null;
+        if (mainLine && mainLine.__amllBlankInterlude) {
+          var prev = player.lyricGroupSize.get(group) || [player.size && player.size[0] || 0, rowH];
+          player.lyricGroupSize.set(group, [prev[0], rowH]);
+        }
+      }
+    }
+
+    function createFrameClock(player) {
+      var lastTime = NaN;
+      var lastDelta = 16;
+
+      function findInterlude(timeMs) {
+        var groups = player.currentLyricGroups || [];
+        var state = player.timelineState || {};
+        var currentTime = timeMs + 20;
+        var currentIndex = state.scrollToIndex || 0;
+        function checkGap(k) {
+          if (k < -1 || k >= groups.length - 1) return null;
+          var prevGroup = k === -1 ? null : groups[k];
+          var nextGroup = groups[k + 1];
+          if (!nextGroup) return null;
+          var gapStart = prevGroup ? prevGroup.endTime : 0;
+          var gapEnd = Math.max(gapStart, nextGroup.startTime - 250);
+          if (gapEnd - gapStart < 4000) return null;
+          if (gapEnd > currentTime && gapStart < currentTime) {
+            return { startTime: gapStart, endTime: gapEnd };
+          }
+          return null;
+        }
+        return checkGap(currentIndex - 1) || checkGap(currentIndex) || checkGap(currentIndex + 1);
+      }
+
+      function stabilizeInterludeDots(timeMs, delta) {
+        var dots = player.interludeDots;
+        var interlude = findInterlude(timeMs);
+        if (!dots || !interlude) return;
+
+        // 渲染帧必须用 seek 固定逐字遮罩时间；但 AMLL 的 setInterlude 会在每次
+        // seek 布局时重置圆点计时。这里把圆点时间恢复到真实间奏进度。
+        dots.currentInterlude = [interlude.startTime, interlude.endTime];
+        dots.currentTime = Math.max(interlude.startTime, timeMs - delta);
+        dots.update(0);
+      }
+
+      function freezeLineAnimations(line, timeMs) {
+        if (!line || !line.splittedWords || !line.getLine) return;
+        var lyricLine = line.getLine();
+        var relativeTime = Math.max(0, timeMs - lyricLine.startTime);
+        var maskTime = Math.min(line.totalDuration || 0, relativeTime);
+        for (var i = 0; i < line.splittedWords.length; i++) {
+          var word = line.splittedWords[i];
+          var elementAnimations = word.elementAnimations || [];
+          for (var j = 0; j < elementAnimations.length; j++) {
+            elementAnimations[j].currentTime = relativeTime;
+            elementAnimations[j].pause();
+          }
+          var maskAnimations = word.maskAnimations || [];
+          for (var k = 0; k < maskAnimations.length; k++) {
+            maskAnimations[k].currentTime = maskTime;
+            maskAnimations[k].pause();
+          }
+        }
+      }
+
+      function freezeLyricAnimations(timeMs) {
+        var groups = player.currentLyricGroups || [];
+        for (var i = 0; i < groups.length; i++) {
+          var group = groups[i];
+          freezeLineAnimations(group.mainLine, timeMs);
+          freezeLineAnimations(group.bgLine, timeMs);
+        }
+      }
+
+      function sync(timeMs, msPerFrame, opts) {
+        opts = opts || {};
+        var delta = Number.isFinite(msPerFrame) && msPerFrame > 0 ? msPerFrame : lastDelta;
+
+        player.setCurrentTime(timeMs, true);
+        stabilizeInterludeDots(timeMs, delta);
+        player.update(delta);
+        stabilizeInterludeDots(timeMs, 0);
+        freezeLyricAnimations(timeMs);
+        lastTime = timeMs;
+        lastDelta = delta;
+      }
+
+      function reset(timeMs) {
+        lastTime = Number.isFinite(timeMs) ? timeMs : NaN;
+      }
+
+      return { sync: sync, reset: reset };
+    }
 
     if (mode === "preview") {
       // ════════════════════════════════════════════════════
@@ -235,6 +512,7 @@
       player.element.style.background = "#2a2a2f";
       player.element.style.mixBlendMode = "normal";
       appEl.appendChild(player.element);
+      var frameClock = createFrameClock(player);
 
       function settleSprings(frames) {
         frames = frames || 60;
@@ -246,14 +524,16 @@
         var wrappers = document.querySelectorAll(".FmKaba_lyricLineWrapper");
         var maxH = 0;
         for (var i = 0; i < wrappers.length; i++) {
+          if (wrappers[i].dataset.amllBlankInterlude === "1") continue;
           maxH = Math.max(maxH, wrappers[i].offsetHeight);
         }
         return maxH || (player.baseFontSize || 48) * 1.2 * 1.7;
       }
 
       function updateMaskBars() {
-        var rowH = getRowHeight();
-        rowH = Math.ceil(rowH * 1.10); // 10% 余量，防底部 descender 裁切（g/y/p 等）
+        var lineH = getRowHeight();
+        var rowH = lineH; // 可见窗口按真实行距裁切；descender 余量由词内 bleed 处理
+        setSingleLineInterludeHeight(player, rowH, lineH);
         var viewportH = window.innerHeight;
         var visibleH = currentVisLines * rowH;
 
@@ -275,12 +555,17 @@
       }
 
       // 初始化：全视口渲染，对齐固定为居中
-      player.setLyricLines(SAMPLE_LINES);
+      player.setLyricLines(withSingleLineBlankInterludes(SAMPLE_LINES));
       player.setAlignAnchor(LayoutAlignAnchor.Center);
       player.setAlignPosition(0.5); // 固定：焦点行始终在视口中央
       await player.calcLayout(true, true);
+      markBlankInterludeWrappers(player);
+      updateMaskBars();
+      await player.calcLayout(true, true);
+      markBlankInterludeWrappers(player);
 
       player.setCurrentTime(staticTime, true);
+      frameClock.reset(staticTime);
       settleSprings(60);
 
       // 初始遮罩
@@ -293,11 +578,10 @@
       window.__amllPauseAutoPlay = function() {};
       window.__amllResumeAutoPlay = function() {};
       window.__amllRenderFrame = function(timeMs) {
-        player.setCurrentTime(timeMs, true);
-        player.update(16);
+        frameClock.sync(timeMs, 16);
       };
 
-      window.__amllApplySettings = function(settings) {
+      window.__amllApplySettings = async function(settings) {
         // 字体 CSS 覆盖
         var styleEl = document.getElementById("__amll-dynamic-overrides");
         if (!styleEl) {
@@ -307,13 +591,15 @@
         }
         var sel1 = ".FmKaba_lyricLine > :nth-child(1),.FmKaba_lyricBgLine > :nth-child(1),.FmKaba_lyricDuetLine > :nth-child(1)";
         var sel2 = ".FmKaba_lyricLine > :nth-child(2),.FmKaba_lyricBgLine > :nth-child(2),.FmKaba_lyricDuetLine > :nth-child(2)";
+        var origFamily = resolveFontFamily(settings.origFontFamily);
+        var transFamily = resolveFontFamily(settings.transFontFamily);
         var rules = [];
         if (settings.origFontSize)   rules.push(sel1 + "{font-size:" + settings.origFontSize + "!important}");
         if (settings.origFontWeight) rules.push(sel1 + "{font-weight:" + settings.origFontWeight + "!important}");
-        if (settings.origFontFamily) rules.push(sel1 + "{font-family:" + settings.origFontFamily + "!important}");
+        if (origFamily) rules.push(sel1 + "{font-family:" + formatFontFamilyValue(origFamily) + "!important}");
         if (settings.transFontSize)   rules.push(sel2 + "{font-size:" + settings.transFontSize + "!important}");
         if (settings.transFontWeight) rules.push(sel2 + "{font-weight:" + settings.transFontWeight + "!important}");
-        if (settings.transFontFamily) rules.push(sel2 + "{font-family:" + settings.transFontFamily + "!important}");
+        if (transFamily) rules.push(sel2 + "{font-family:" + formatFontFamilyValue(transFamily) + "!important}");
 
         // 描边特效
         if (settings.stroke && settings.stroke.enabled) {
@@ -342,11 +628,15 @@
         // 可见行数（只改遮罩，不动歌词）
         if (typeof settings.visibleLines === "number") {
           currentVisLines = settings.visibleLines;
+          document.body.dataset.visibleLines = String(currentVisLines);
         }
 
         // 字体变化后重算布局 + 稳定 springs + 更新遮罩
+        await ensureFontsLoaded([origFamily, transFamily, "AMLL-Orig", "AMLL-Trans"]);
         player.calcLayout(true, true).then(function() {
+          markBlankInterludeWrappers(player);
           player.setCurrentTime(staticTime, true);
+          frameClock.reset(staticTime);
           settleSprings(60);
           updateMaskBars();
         });
@@ -382,12 +672,14 @@
       const sel1 = ".FmKaba_lyricLine > :nth-child(1),.FmKaba_lyricBgLine > :nth-child(1),.FmKaba_lyricDuetLine > :nth-child(1)";
       const sel2 = ".FmKaba_lyricLine > :nth-child(2),.FmKaba_lyricBgLine > :nth-child(2),.FmKaba_lyricDuetLine > :nth-child(2)";
       const allTextSel = ".FmKaba_lyricLine,.FmKaba_lyricBgLine,.FmKaba_lyricDuetLine";
+      const resolvedOrigFamily = resolveFontFamily(origFontFamily);
+      const resolvedTransFamily = resolveFontFamily(transFontFamily);
       if (origFontSize)  overrides.push(sel1 + "{font-size:" + origFontSize + "!important}");
       if (transFontSize)  overrides.push(sel2 + "{font-size:" + transFontSize + "!important}");
       if (origFontWeight) overrides.push(sel1 + "{font-weight:" + origFontWeight + "!important}");
       if (transFontWeight)overrides.push(sel2 + "{font-weight:" + transFontWeight + "!important}");
-      if (origFontFamily) overrides.push(sel1 + "{font-family:" + origFontFamily + "!important}");
-      if (transFontFamily)overrides.push(sel2 + "{font-family:" + transFontFamily + "!important}");
+      if (resolvedOrigFamily) overrides.push(sel1 + "{font-family:" + formatFontFamilyValue(resolvedOrigFamily) + "!important}");
+      if (resolvedTransFamily)overrides.push(sel2 + "{font-family:" + formatFontFamilyValue(resolvedTransFamily) + "!important}");
 
       if (strokeEnabled) {
         overrides.push(allTextSel + "{-webkit-text-stroke:" + strokeWidth + "px " + strokeColor + " !important}");
@@ -408,15 +700,18 @@
         player.element.style.background = "transparent";
         player.element.style.mixBlendMode = "normal";
         appEl.appendChild(player.element);
+        var frameClock = createFrameClock(player);
 
         function resizeMask() {
           var wrappers = document.querySelectorAll(".FmKaba_lyricLineWrapper");
           var maxH = 0;
           for (var i = 0; i < wrappers.length; i++) {
+            if (wrappers[i].dataset.amllBlankInterlude === "1") continue;
             maxH = Math.max(maxH, wrappers[i].offsetHeight);
           }
-          var rowH = maxH || (player.baseFontSize || 48) * 1.2 * 1.7;
-          rowH = Math.ceil(rowH * 1.10); // 10% 余量，防底部裁切
+          var lineH = maxH || (player.baseFontSize || 48) * 1.2 * 1.7;
+          var rowH = lineH; // 可见窗口按真实行距裁切；descender 余量由词内 bleed 处理
+          setSingleLineInterludeHeight(player, rowH, lineH);
           appEl.style.height = (visibleLines * rowH) + "px";
         }
 
@@ -427,12 +722,17 @@
         var parsed = parseTTML(ttml);
         if (!parsed.lines || !parsed.lines.length) throw new Error("TTML parse returned empty");
 
-        player.setLyricLines(parsed.lines);
+        player.setLyricLines(withSingleLineBlankInterludes(parsed.lines));
         player.setAlignAnchor(LayoutAlignAnchor.Center);
         player.setAlignPosition(alignPosition);
+        await ensureFontsLoaded([resolvedOrigFamily, resolvedTransFamily, "AMLL-Orig", "AMLL-Trans"]);
         await player.calcLayout(true, true);
+        markBlankInterludeWrappers(player);
+        resizeMask();
+        await player.calcLayout(true, true);
+        markBlankInterludeWrappers(player);
 
-        var autoPlayPaused = false;
+        var autoPlayPaused = true;
         window.__amllPauseAutoPlay = function() { autoPlayPaused = true; };
         window.__amllResumeAutoPlay = function() { autoPlayPaused = false; };
 
@@ -440,7 +740,31 @@
         var endTime = parsed.lines[parsed.lines.length - 1].endTime;
         var realStart = performance.now();
         var initialResizeDone = false;
-        var readySignaled = false;
+        var readySignaled = true;
+
+        player.setCurrentTime(startTime, true);
+        frameClock.reset(startTime);
+        player.update(16);
+        resizeMask();
+        window.addEventListener("resize", resizeMask);
+
+        window.__amllStartTime = startTime;
+        window.__amllRenderFrame = function(timeMs, msPerFrame) {
+          frameClock.sync(timeMs, msPerFrame || 16);
+          resizeMask();
+        };
+        window.__amllWarmup = async function(timeMs, msPerFrame) {
+          var delta = msPerFrame || 16;
+          player.setCurrentTime(timeMs, true);
+          frameClock.reset(timeMs);
+          await player.calcLayout(false, true);
+          markBlankInterludeWrappers(player);
+          var steps = Math.ceil(2000 / delta);
+          for (var i = 0; i < steps; i++) player.update(delta);
+          resizeMask();
+          return new Promise(function(r) { requestAnimationFrame(r); });
+        };
+        window.__amllReady = true;
 
         function tick() {
           if (!autoPlayPaused) {
@@ -463,14 +787,15 @@
               window.__amllRenderFrame = function(timeMs, msPerFrame) {
                 // skipAnimation=true：让弹簧从当前状态自然演进到目标时间，
                 // 而不是触发 AMLL 的"用户跳转"过渡动画（会导致逐字动画加速 + 弹簧回弹消失）
-                player.setCurrentTime(timeMs, true);
-                player.update(msPerFrame || 16);
+                frameClock.sync(timeMs, msPerFrame || 16);
                 resizeMask();
               };
               window.__amllWarmup = async function(timeMs, msPerFrame) {
                 var delta = msPerFrame || 16;
                 player.setCurrentTime(timeMs, true);
+                frameClock.reset(timeMs);
                 await player.calcLayout(false, true);
+                markBlankInterludeWrappers(player);
                 // 推进足够的弹簧时间（约 2s）确保所有弹簧收敛
                 var steps = Math.ceil(2000 / delta);
                 for (var i = 0; i < steps; i++) player.update(delta);
