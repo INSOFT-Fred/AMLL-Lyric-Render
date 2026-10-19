@@ -1,15 +1,20 @@
 import { TitleBar } from './components/TitleBar';
 import { Sidebar } from './components/Sidebar';
 import { PreviewPane } from './components/PreviewPane';
+import { RenderDock } from './components/RenderDock';
+import { useIpcBootstrap } from './hooks/useIpcBootstrap';
 
 export default function App() {
+  useIpcBootstrap();
+
   return (
-    <div className="flex flex-col h-screen w-screen overflow-hidden bg-[#0b0b0d]">
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#0a0a0c] text-zinc-200">
       <TitleBar />
-      <div className="flex flex-1 min-h-0 overflow-hidden">
+      <div className="flex min-h-0 flex-1">
         <Sidebar />
         <PreviewPane />
       </div>
+      <RenderDock />
     </div>
   );
 }

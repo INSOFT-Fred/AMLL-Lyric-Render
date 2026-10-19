@@ -1,238 +1,260 @@
 # AMLL Lyric Render
 
-将 TTML 逐字歌词渲染为带透明通道的 ProRes 4444 视频，动效完全还原 Apple Music 歌词界面（基于 [applemusic-like-lyrics](https://github.com/Steve-xmh/applemusic-like-lyrics)）。输出视频可直接叠加在任意视频上层作为字幕轨。
+基于 [Apple Music-like Lyrics](https://github.com/Steve-xmh/applemusic-like-lyrics) 的逐字歌词视频渲染器。它读取带逐字时间轴的 TTML，在 Chromium 中逐帧驱动 AMLL 动画，并输出带 Alpha 透明通道的视频，可直接作为字幕层导入剪辑或合成软件。
 
----
+项目同时提供 Electron 图形界面和命令行入口。GUI 预览与最终输出共用 `index.html`、字体加载和布局参数，因此分辨率、可见行、字体、行高、描边、阴影及文字透明度均可所见即所得地调整。
 
-## 目录
+## 主要功能
 
-- [功能特性](#功能特性)
-- [环境要求](#环境要求)
-- [快速开始](#快速开始)
-- [命令行参数](#命令行参数)
-- [并行渲染](#并行渲染)
-- [TTML 文件格式](#ttml-文件格式)
-- [字体配置](#字体配置)
-- [输出格式](#输出格式)
-- [工作原理](#工作原理)
-- [项目结构](#项目结构)
-- [故障排查](#故障排查)
-
----
-
-## 功能特性
-
-- 输入标准 TTML 逐字歌词文件，输出 ProRes 4444（含 Alpha 通道）`.mov` 视频
-- 完整还原 AMLL 弹簧动效：逐字高亮、行滚动、入场/出场动画
-- 支持自定义分辨率、帧率、可见行数、字体、描边、阴影
-- **并行渲染**：多 worker 同时截图，串行 ProRes 编码，充分利用多核同时避免编码阶段内存/CPU 爆炸
-- Electron GUI，实时显示总进度、各 worker 分段进度、编码阶段状态
-
----
+- AMLL 逐字高亮、强调动画、行滚动和间奏过渡
+- 原文与翻译分别选择本地字体、字号、字重和行高
+- 自动为 y、g、j、p、q 等下降部保留逐字遮罩绘制空间，避免被译文层或 mask 裁切
+- 自动计算原文与翻译的安全间距；自定义行高后会重新排版并重算可见框高度
+- 1～10 行可见窗口、焦点行位置及画布 X/Y 偏移
+- 描边、阴影、未唱原文不透明度、译文不透明度
+- 720p、1080p、4K 或自定义分辨率，1～240 fps
+- 单进程与多进程分段截图；并行模式带 overlap 预热，降低分段边界跳变
+- 四种 Alpha 视频输出：ProRes 4444、QTRLE、FFV1、VP9 WebM
+- GUI 内实时预览、播放/拖动、总体/worker/编码进度和渲染日志
 
 ## 环境要求
 
-| 依赖 | 版本 |
-|------|------|
-| Node.js | ≥ 18 |
-| ffmpeg | 任意版本，需在 PATH 中 |
-| Electron | 33（已包含在 devDependencies） |
+- Node.js 22.12 或更高版本（Puppeteer 25 的运行要求）
+- npm
+- `ffmpeg` 已安装并可从 `PATH` 调用
+- Windows 是当前 Electron 界面的主要运行环境；核心渲染脚本本身使用 Node.js、Puppeteer 和 ffmpeg
 
----
+Windows 安装包内包含 Electron 的 Node 运行时和配套 Chromium，使用安装包时只需另外安装 ffmpeg。源码构建需要以下 Node/npm 环境。
 
-## 快速开始
+检查依赖：
 
-```bash
-# 安装依赖
-npm install
+```powershell
+node --version
+ffmpeg -version
+```
 
-# 启动 Electron GUI（推荐）
+## 安装与启动
+
+```powershell
+npm ci
 npm run dev
+```
 
-# 或直接命令行渲染（单线程）
-node render.js \
-  --ttml=./assets/your_lyrics.ttml \
-  --width=1920 --height=1080 --fps=30 \
-  --output=output.mov
+`npm run dev` 会先用 Vite 构建 React 界面，再启动 Electron。Electron 会自动启动端口 `3000` 的本地资源服务器。
 
-# 并行渲染（使用全部 CPU 核心）
-node render.js \
-  --mode=orchestrator \
-  --ttml=./assets/your_lyrics.ttml \
+其他脚本：
+
+```powershell
+# 只启动供 AMLL 页面和 TTML/字体 API 使用的 Express 服务
+npm start
+
+# 只启动 Vite 开发服务器
+npm run dev:vite
+
+# 只构建 React renderer
+npm run build:renderer
+
+# 类型检查、回归测试、renderer 构建
+npm run check
+
+# 构建 renderer、收集 Chromium 并由 electron-builder 打包 Windows 安装包
+npm run build
+```
+
+`npm run dist` 与 `npm run build` 相同，会先重新构建，避免打包旧界面。首次安装若跳过了浏览器下载，执行 `npx puppeteer browsers install chrome`。
+
+## GUI 参数
+
+### 布局
+
+- **可见行数**：同时显示 1～10 行；GUI 默认 1 行。
+- **焦点行位置**：`0` 为顶部、`0.5` 为居中、`1` 为底部。
+- **可见区域偏移 X/Y**：相对输出画布左上角移动歌词窗口。X 会同时缩小可排版宽度；Y 会被限制在画布内，避免完整可见框越界。
+
+可见框高度不是固定字号乘数。页面会在字体加载、原/译安全间距和自定义行高应用后，读取真实歌词 wrapper 高度，再乘以可见行数；因此原文与译文都会被纳入窗口高度。
+
+### 字体
+
+原文和翻译分别支持：
+
+- 本地 `.otf`、`.ttf`、`.ttc`、`.otc`、`.woff`、`.woff2`
+- 字号（px）；`0` 表示使用 AMLL 自动字号
+- 字重：100、300、normal、500、600、bold、800、900
+- 行高（px）；`0` 表示使用 AMLL 默认行高
+
+字体既可以填写 `assets` 下的文件名/相对路径，也可以通过文件选择器使用绝对路径。服务器通过同源 `/api/font` 路由加载本地字体，预览和离线渲染使用相同逻辑。
+
+默认字体配置为：
+
+- 原文：`assets/orig-font.otf`（GUI 值 `orig-font.otf`）
+- 翻译：`assets/trans-font.ttf`（GUI 值 `trans-font.ttf`）
+
+原文和译文行高留空时，维持 AMLL 当前默认排版。页面还会根据实际字体度量自动补足原文下降部到翻译行之间的安全距离；设置自定义行高后仍会执行同一计算。
+
+### 效果
+
+- 描边：颜色及 `0.5～8px` 宽度
+- 阴影：X/Y 偏移、模糊和不透明度
+- 未唱到的原文不透明度：默认 `0.4`
+- 翻译行不透明度：默认 `0.3`
+
+### 输出
+
+| 编码器 ID | 容器 | 像素格式/特点 |
+| --- | --- | --- |
+| `prores_4444` | MOV | ProRes 4444，`yuva444p10le`，后期兼容性优先 |
+| `qtrle_alpha` | MOV | QuickTime Animation，`argb`，经典无损 Alpha |
+| `ffv1_alpha` | MKV | FFV1 level 3，`bgra`，无损且支持多线程 slice |
+| `vp9_alpha_webm` | WebM | VP9 lossless，`yuva420p`，文件通常更小 |
+
+选择编码器时，GUI 会把输出扩展名同步改为 `.mov`、`.mkv` 或 `.webm`。
+
+GUI 默认使用无损 QTRLE；CLI 默认使用 ProRes 4444。
+
+安装包中的相对输出路径会写入用户“视频”目录。编码先写入任务临时文件，成功后才替换输出文件；编码失败会保留原有成品。取消会等待当前任务的子进程退出，再清理该任务的帧缓存。
+
+### 并行渲染
+
+关闭时由一个 Puppeteer 页面顺序渲染全片。开启后，orchestrator 将总帧区间平均切成多个 segment，每个 worker 从提前的 overlap 时刻开始推进；正式区间之外的预热帧会走同样的布局和截图路径，但不会落盘。所有 worker 完成后，帧会按全局序号汇集，并由单个 ffmpeg 进程统一编码。
+
+- GUI 默认并发数会在读取系统信息后设为物理核心数。
+- overlap 默认 `5000ms`，用于让行滚动和弹簧状态在分段起点前收敛。
+- 并发越高，Puppeteer 内存和临时 PNG 磁盘占用越大；4K/60fps 时应保守设置。
+
+并行模式和单进程共用帧时钟与绘制路径，但 AMLL 弹簧动画、浏览器字体与布局可能产生微小帧差异；需要逐像素可重复结果时，请先验证目标素材与环境。
+
+## 命令行渲染
+
+单进程示例：
+
+```powershell
+node render.js `
+  --mode=single `
+  --ttml=./assets/test.ttml `
+  --width=1920 --height=1080 --fps=30 `
+  --visible-lines=1 --align-position=0.5 `
+  --orig-font-family=./assets/orig-font.otf `
+  --trans-font-family=./assets/trans-font.ttf `
+  --output=output.mov --encoder=prores_4444
+```
+
+并行示例：
+
+```powershell
+node render.js `
+  --mode=orchestrator `
+  --concurrency=8 --overlap-ms=5000 `
+  --ttml=./assets/test.ttml `
+  --width=1920 --height=1080 --fps=30 `
   --output=output.mov
 ```
 
----
+`render.js` 通过 `/api/health` 识别并复用本项目的本地服务器；无关服务占用端口时会报错。若目标端口没有服务，会自行启动 `index.js`，结束后关闭自己启动的服务器。视频末尾固定额外保留 3000ms，时长与预览共用 TTML 解析器计算。
 
-## 命令行参数
+### 命令行参数
 
-### 通用参数
-
-| 参数 | 默认值 | 说明 |
-|------|--------|------|
-| `--ttml` | `./assets/test.ttml` | TTML 歌词文件路径 |
-| `--width` | `1920` | 输出宽度（px） |
-| `--height` | `1080` | 输出高度（px） |
-| `--fps` | `30` | 帧率 |
-| `--output` | `output.mov` | 输出视频路径 |
-| `--visible-lines` | `3` | 同时可见的歌词行数 |
-| `--orig-font-size` | — | 原文字体大小（如 `72px`） |
-| `--trans-font-size` | — | 译文字体大小 |
-| `--orig-font-weight` | — | 原文字重（如 `bold`、`600`） |
-| `--trans-font-weight` | — | 译文字重 |
-| `--stroke-enabled` | `0` | 描边开关（`1` 启用） |
+| 参数 | CLI 默认值 | 说明 |
+| --- | --- | --- |
+| `--mode` | `single` | `single`、`orchestrator`；`worker` 为内部模式 |
+| `--ttml` | `./assets/test.ttml` | TTML 文件路径 |
+| `--width` / `--height` | `1920` / `1080` | 输出画布尺寸 |
+| `--fps` | `30` | 输出帧率 |
+| `--output` | `output.mov` | 输出文件 |
+| `--encoder` | `prores_4444` | 上表中的编码器 ID |
+| `--visible-lines` | `3` | 可见行数；注意 GUI 默认值为 1 |
+| `--align-position` | `0.5` | 焦点行在可见框中的相对位置 |
+| `--offset-x` / `--offset-y` | `0` / `0` | 可见区域画布偏移（px） |
+| `--orig-font-family` | 空 | 原文字体文件或 CSS 字体族 |
+| `--trans-font-family` | 空 | 翻译字体文件或 CSS 字体族 |
+| `--orig-font-size` / `--trans-font-size` | 空 | CSS 字号，例如 `72px` |
+| `--orig-font-weight` / `--trans-font-weight` | 空 | CSS 字重，例如 `600`、`bold` |
+| `--orig-line-height` / `--trans-line-height` | 空 | CSS 行高，例如 `84px`；空值使用 AMLL 默认值 |
+| `--stroke-enabled` | `0` | `1` 开启描边 |
 | `--stroke-color` | `#000000` | 描边颜色 |
 | `--stroke-width` | `3` | 描边宽度（px） |
-| `--shadow-enabled` | `0` | 阴影开关（`1` 启用） |
-| `--shadow-offset-x` | `1` | 阴影水平偏移（px） |
-| `--shadow-offset-y` | `2` | 阴影垂直偏移（px） |
+| `--shadow-enabled` | `0` | `1` 开启阴影 |
+| `--shadow-offset-x` / `--shadow-offset-y` | `1` / `2` | 阴影偏移（px） |
 | `--shadow-blur` | `2` | 阴影模糊半径 |
 | `--shadow-opacity` | `0.7` | 阴影不透明度 |
-| `--server-port` | `3000` | Express 服务器端口 |
-| `--server-host` | `http://localhost` | Express 服务器地址（含协议） |
+| `--unsung-opacity` | `0.4` | 未唱到原文的不透明度 |
+| `--trans-opacity` | `0.3` | 翻译行不透明度 |
+| `--server-port` | `3000` | 本地服务端口 |
+| `--server-host` | `http://localhost` | 本地服务地址，不含端口 |
+| `--concurrency` | 可用逻辑 CPU 数 | orchestrator worker 数量，1～256 |
+| `--overlap-ms` | `5000` | 分段起点前的预热时长 |
+| `--temp-root` | 输出目录 | 临时任务目录的父路径；每个任务另建唯一子目录，结束时自动清理 |
 
-### 并行渲染参数
+PowerShell 中包含 `#` 的颜色值建议整体引用，例如 `"--stroke-color=#202020"`。
 
-| 参数 | 默认值 | 说明 |
-|------|--------|------|
-| `--mode` | `single` | `single`（单线程）/ `orchestrator`（并行调度）/ `worker`（内部，由 orchestrator 启动） |
-| `--concurrency` | CPU 核心数 | 并行 worker 数量 |
-| `--overlap-ms` | `3000` | 每段预热重叠时长（ms），用于消除分段边界动画伪影 |
+## TTML 格式
 
----
-
-## 并行渲染
-
-### 架构
-
-```
-Orchestrator
-  ├─ 解析 TTML，将全片切分为 N 个 segment
-  ├─ 并行启动 N 个 Worker（同时截图 PNG）
-  │    Worker 0 → segment 0 的帧
-  │    Worker 1 → segment 1 的帧
-  │    ...
-  ├─ 所有 Worker 完成后，串行编码每段 ProRes
-  │    ffmpeg: segment-000 PNG → .mov
-  │    ffmpeg: segment-001 PNG → .mov
-  │    ...（每段编码完立即删除 PNG，释放磁盘）
-  └─ ffmpeg concat → 最终输出
-```
-
-### Overlap 预热机制
-
-除第一段外，每段会提前 `overlap-ms` 毫秒开始内部推进（但不截图），等待 AMLL 弹簧动效收敛到稳定状态，确保分段交界处画面无缝衔接。
-
-**背景**：AMLL 在接收到时间跳转信号时，会播放从当前行切换到目标行的过渡动画（模拟用户拖动进度条）。若直接从分段起点开始截图，非首段的开头会出现明显的跳转伪影。Overlap 区间让这段过渡动画在正式截图前完全收敛。
-
-### ProRes 串行编码
-
-截图阶段并行，编码阶段串行。ProRes 4444 编码极为吃 CPU/内存（4K 60fps 单进程可达 40 GB+），多进程并发编码会导致系统卡死，因此编码始终只运行一个 ffmpeg 实例。
-
----
-
-## TTML 文件格式
-
-必须包含 Apple Music 风格的逐字时间轴（word-level timing）：
+输入由 `@applemusic-like-lyrics/ttml` 解析。典型逐字 TTML：
 
 ```xml
 <p begin="00:11.437" end="00:14.420">
-  <span begin="00:11.437" end="00:11.788">「</span>
-  <span begin="00:11.788" end="00:11.943">ね</span>
-  ...
-  <span ttm:role="x-translation" xml:lang="zh-CN">翻译文本</span>
+  <span begin="00:11.437" end="00:11.788">Some</span>
+  <span begin="00:11.788" end="00:12.120"> lyrics</span>
+  <span ttm:role="x-translation" xml:lang="zh-CN">歌词翻译</span>
 </p>
 ```
 
-- 每个 `<p>` 是一行歌词，支持翻译子元素
-- 每个 `<span>` 是一个字符或词，含 `begin`/`end` 毫秒级时间
-- 翻译歌词用 `ttm:role="x-translation"` 标记
+- 每个 `<p>` 表示一行并包含行级 `begin`/`end`。
+- 原文逐字或逐词 `<span>` 包含自己的 `begin`/`end`。
+- 翻译使用 `ttm:role="x-translation"`。
+- 罗马音可以由解析器读入，但当前渲染样式会隐藏第三子行。
 
-兼容 `@applemusic-like-lyrics/ttml` 的所有格式。
+## 渲染流程
 
----
+1. Express 仅监听本机 `127.0.0.1`，提供 `index.html`、依赖、`/api/ttml` 和 `/api/font`；拒绝跨站资源请求与其他项目文件访问。
+2. Puppeteer 以透明背景打开带完整参数的页面。
+3. 页面加载字体、解析 TTML、创建 `LyricPlayer`，完成自动间距与可见框计算。
+4. 渲染器调用 `__amllWarmup` 建立分段起点前的稳定布局。
+5. 每帧调用 `__amllRenderFrame(targetTime, msPerFrame)`，再截取透明 PNG。
+6. `setCurrentTime(..., true)` 负责 seek 到绝对目标时间；逐字 Web Animations 和 CSS 过渡随后被固定到歌词时间，避免截图耗时影响动画速度。预览主动跳转会先收敛目标布局，暂停时也能显示目标歌词。
+7. ffmpeg 将全局连续 PNG 序列编码为所选 Alpha 视频。
 
-## 字体配置
+页面中的帧时钟和 seek/freeze 顺序是逐字时序的关键路径。布局、字体或样式功能应避免在其中加入额外的时间推进。
 
-项目内置两个自定义字体，通过 `@font-face` 加载：
-
-| 字体族 | 文件 | 用途 |
-|--------|------|------|
-| `AMLL-Orig` | `assets/orig-font.otf` | 原歌词 |
-| `AMLL-Trans` | `assets/trans-font.ttf` | 翻译歌词 |
-
-如需替换字体，将字体文件放入 `assets/`，修改 `index.html` 中的 `@font-face` 声明即可。
-
----
-
-## 输出格式
-
-- **视频编码**：Apple ProRes 4444（`prores_ks -profile:v 4444`）
-- **像素格式**：`yuva444p10le`（10-bit YUV + 完整 Alpha 通道）
-- **容器**：QuickTime MOV
-- **内容**：歌词字幕为纯白色，其余区域完全透明（Alpha = 0）
-
-此格式可在 Final Cut Pro、DaVinci Resolve、Premiere Pro 等剪辑软件中直接作为字幕层叠加。
-
----
-
-## 工作原理
-
-1. **Express 服务器**提供静态资源和 TTML API（`GET /api/ttml?path=<path>`）
-2. **render.js** 启动 Puppeteer 无头 Chrome，打开携带所有参数的页面 URL
-3. 页面加载 AMLL 引擎，解析 TTML，初始化 `LyricPlayer`，触发 `window.__amllReady`
-4. render.js 收到就绪信号后暂停页面的 auto-play 帧循环
-5. **Warmup**：调用 `window.__amllWarmup(t)` 令弹簧瞬间跳到目标时刻的稳定状态，消除边界伪影
-6. **逐帧循环**：
-   - `window.__amllRenderFrame(t, msPerFrame)` — 精确推进到第 `t` 毫秒
-   - `page.screenshot({ omitBackground: true })` — 截取透明 PNG
-7. 所有帧完成后，ffmpeg 编码为 ProRes 4444 视频
-
-### 透明通道
-
-- 无头 Chrome 启动时加 `--default-background-color=0`（透明背景）
-- `page.screenshot({ omitBackground: true })` 输出含 Alpha 的 PNG
-- ffmpeg 用 `-pix_fmt yuva444p10le` 保留 Alpha 通道
-
----
+回归检查、打包资源、进程约定与清理规则见 [开发维护文档](docs/development.md)。
 
 ## 项目结构
 
+```text
+├─ electron/
+│  ├─ main.js                 Electron 窗口与本地服务生命周期
+│  ├─ ipc-handlers.js         文件对话框、系统信息、渲染 IPC
+│  ├─ preload.js              安全暴露给 React 的 IPC
+│  ├─ render-manager.js       CLI 子进程与渲染进度聚合
+│  └─ server-manager.js       Express 服务管理
+├─ src/
+│  ├─ components/             Sidebar、PreviewPane、RenderDock 等界面
+│  ├─ hooks/                  IPC 初始化与事件订阅
+│  ├─ lib/                    参数类型、预览 URL、编码器定义
+│  └─ store/appStore.ts       Zustand 参数及渲染状态
+├─ assets/                    TTML 与默认/测试字体
+├─ tests/                     服务、参数与进程生命周期回归
+├─ scripts/prepare-browser.cjs 打包前收集配套 Chromium
+├─ index.html                 AMLL 页面、布局、逐帧时钟与预览控制器
+├─ index.js                   Express 静态、TTML、字体服务
+├─ render.js                  single/orchestrator/worker 入口
+├─ render-core.js             Puppeteer 逐帧截图与统一编码
+└─ render-encoders.json       Alpha 编码器参数
 ```
-├── electron/
-│   ├── main.js              # Electron 主进程
-│   └── render-manager.js    # 渲染进程管理 & 进度聚合
-├── src/
-│   ├── components/
-│   │   ├── RenderControls.tsx   # 渲染控制 & 进度 UI
-│   │   └── OutputSettings.tsx   # 输出参数设置（含并行配置）
-│   ├── hooks/
-│   │   └── useRenderProgress.ts # IPC 进度订阅 Hook
-│   ├── store/
-│   │   └── renderParamsStore.ts # Zustand 全局状态
-│   └── lib/
-│       └── types.ts             # TypeScript 类型定义
-├── render.js        # 渲染入口（orchestrator / worker / single 三模式）
-├── render-core.js   # 共享渲染核心（Puppeteer 截图逻辑）
-├── index.js         # Express 静态服务器（供 Puppeteer 访问 AMLL 页面）
-└── index.html       # AMLL 歌词渲染页面
-```
-
----
 
 ## 故障排查
 
-| 现象 | 可能原因 | 解决 |
-|------|----------|------|
-| `ffmpeg` 找不到 | 未安装或不在 PATH | `winget install ffmpeg` / `brew install ffmpeg` |
-| 视频背景不透明 | screenshot 缺少 `omitBackground` | 确认 `render-core.js` 中 `omitBackground: true` |
-| 分段边界有跳转伪影 | overlap 时间不足 | 增大 `--overlap-ms`（默认 3000ms） |
-| 并行渲染卡死 | 内存不足 | 减少 `--concurrency`，或降低分辨率/帧率 |
-| 服务器启动超时 | 端口被占用 | 更换 `--server-port` |
-| 逐字动画速度异常 | `__amllRenderFrame` 实现问题 | 检查 `index.html` 中的帧推进逻辑 |
+| 现象 | 建议 |
+| --- | --- |
+| 找不到 ffmpeg | 确认 `ffmpeg -version` 可运行，并重启终端/Electron |
+| 找不到 Chromium | 源码环境执行 `npx puppeteer browsers install chrome`；Windows 安装包应包含 `resources/chrome` |
+| 端口 3000 被占用 | 关闭占用进程，或在 CLI 同时调整 `--server-port` 与 `--server-host` 配置 |
+| 字体没有生效 | 检查扩展名是否受支持、文件路径是否存在；绝对路径优先通过 GUI 选择 |
+| 输出背景不透明 | 确认使用表中支持 Alpha 的编码器，并在后期软件中正确解释 Alpha |
+| 分段交界处跳变 | 增大 `--overlap-ms`，或先关闭并行对比单进程结果 |
+| 内存或磁盘占用过高 | 降低并发、分辨率或帧率；渲染期间会生成无压缩 PNG 序列 |
+| 原文下降部被截断 | 确认使用当前 `index.html`；逐字 mask 应以 `repeat-y` 配合 `mask-clip: no-clip` 扩展垂直绘制范围，不能用 padding 扩盒 |
+| 逐字动画提前结束 | 检查帧时钟是否仍按绝对 `targetTime` 调用 `setCurrentTime`，且没有重复累计 `delta` |
 
----
+## 许可证与版权
 
-## 许可证
-
-本项目基于 [applemusic-like-lyrics](https://github.com/Steve-xmh/applemusic-like-lyrics) 构建。视频输出内容和歌词文件版权归原作者所有。
+本项目基于 Apple Music-like Lyrics 及其相关依赖构建。请分别遵守项目依赖的许可证；歌词、字体和输出视频内容的版权由各自权利人所有。

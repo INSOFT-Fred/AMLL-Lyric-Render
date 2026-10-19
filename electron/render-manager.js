@@ -1,345 +1,356 @@
-const { spawn, execSync } = require('child_process');
 const path = require('path');
+const os = require('os');
 const fs = require('fs');
-const { DEFAULT_RENDER_ENCODER_ID, getRenderEncoderById, replaceOutputExtension } = require('./render-encoders');
+const readline = require('readline');
+const { spawnNode, terminateProcessTree } = require('./process-utils');
+const { DEFAULT_RENDER_ENCODER_ID, RENDER_ENCODERS, getRenderEncoderById, replaceOutputExtension } = require('./render-encoders');
 
-let renderProcess = null;
-
-// ─────────────────────────────────────────
-// 聚合进度状态
-// ─────────────────────────────────────────
-
-const state = {
-  phase: 'idle',          // idle | planning | rendering | concat | cleanup | done | error
-  totalFrames: 0,
-  currentFrames: 0,
-  percent: 0,
-  elapsed: 0,
-  eta: 0,
-  activeWorkers: 0,
-  completedSegments: 0,
-  totalSegments: 0,
-  workers: {},            // workerId -> workerState
-  segments: {},            // segmentIndex -> segmentState
-  outputPath: '',
-};
-
-// 旧的纯文本 progress 正则（向后兼容单线程模式）
-const legacyProgressRegex = /\[render\].*?(\d+)\/(\d+)\s*\((\d+\.?\d*)%\).*?elapsed\s+(\d+)s\s*\|\s*ETA\s+(\d+)s/;
+const ROOT = path.join(__dirname, '..');
+const PHASES = new Set(['idle', 'planning', 'rendering', 'assembling', 'encoding', 'cleanup', 'done', 'error']);
+let activeJob = null;
+let state;
 
 function resetState() {
-  state.phase = 'idle';
-  state.totalFrames = 0;
-  state.currentFrames = 0;
-  state.percent = 0;
-  state.elapsed = 0;
-  state.eta = 0;
-  state.activeWorkers = 0;
-  state.completedSegments = 0;
-  state.totalSegments = 0;
-  state.workers = {};
-  state.segments = {};
+  state = {
+    phase: 'planning', totalFrames: 0, currentFrames: 0, percent: 0,
+    elapsed: 0, eta: 0, activeWorkers: 0, completedSegments: 0, totalSegments: 0,
+    workers: {}, segments: {}, encoding: null, assembling: null, startedAt: Date.now(),
+  };
+}
+
+function finite(value, fallback = 0) {
+  return Number.isFinite(value) ? value : fallback;
 }
 
 function aggregateProgress() {
-  const totalFrames = state.totalFrames;
-  if (totalFrames <= 0) return;
-
-  let completedFrames = 0;
-  const segKeys = Object.keys(state.segments);
-  let doneSegs = 0;
-  let activeWorkers = 0;
-
-  for (const k of segKeys) {
-    const seg = state.segments[k];
-    const segFrames = seg.outputEndFrameExclusive - seg.outputStartFrame;
-
-    if (seg.status === 'done' || seg.status === 'encoded') {
-      completedFrames += segFrames;
-      if (seg.status === 'done') doneSegs++;
+  const segments = Object.values(state.segments);
+  if (state.totalFrames <= 0 || segments.length === 0) return;
+  let frames = 0;
+  let completed = 0;
+  for (const segment of segments) {
+    const count = Math.max(0, segment.outputEndFrameExclusive - segment.outputStartFrame);
+    if (segment.status === 'done') {
+      frames += count;
+      completed++;
     } else {
-      // 进行中的段：用本段已截图帧数（localFrames）估算贡献
-      const wid = String(seg.segmentIndex);
-      const w = state.workers[wid];
-      if (w && w.localFrames) {
-        completedFrames += w.localFrames;
-      }
-      if (w && w.status === 'rendering') activeWorkers++;
+      const worker = Object.values(state.workers).find((item) => item.segmentIndex === segment.segmentIndex);
+      frames += Math.min(count, Math.max(0, worker?.localFrames || 0));
     }
   }
-
-  state.currentFrames = completedFrames;
-  state.percent = parseFloat(((completedFrames / totalFrames) * 100).toFixed(1));
-  state.activeWorkers = activeWorkers;
-  state.completedSegments = doneSegs;
+  state.currentFrames = Math.min(state.totalFrames, frames);
+  state.percent = Number(((state.currentFrames / state.totalFrames) * 100).toFixed(1));
+  state.completedSegments = completed;
+  state.activeWorkers = Object.values(state.workers).filter((worker) => (
+    ['warming', 'rendering'].includes(worker.status)
+    && state.segments[String(worker.segmentIndex)]?.status !== 'done'
+  )).length;
 }
 
-function sendProgress(eventSender) {
+function sendProgress(send) {
   aggregateProgress();
-  eventSender('render:progress', {
+  state.elapsed = Math.max(0, Math.floor((Date.now() - state.startedAt) / 1000));
+  if (state.phase === 'rendering' && state.currentFrames > 0) {
+    state.eta = Math.max(0, Math.round(state.elapsed / state.currentFrames * (state.totalFrames - state.currentFrames)));
+  } else if (state.phase === 'done') state.eta = 0;
+  send('render:progress', {
     phase: state.phase,
     overall: {
-      currentFrames: state.currentFrames,
-      totalFrames: state.totalFrames,
-      percent: state.percent,
-      elapsed: state.elapsed,
-      eta: state.eta,
-      activeWorkers: state.activeWorkers,
-      completedSegments: state.completedSegments,
+      currentFrames: state.currentFrames, totalFrames: state.totalFrames,
+      percent: state.percent, elapsed: state.elapsed, eta: state.eta,
+      activeWorkers: state.activeWorkers, completedSegments: state.completedSegments,
       totalSegments: state.totalSegments,
     },
-    workers: Object.values(state.workers),
-    segments: Object.values(state.segments),
+    workers: Object.values(state.workers).map((worker) => ({ ...worker })),
+    segments: Object.values(state.segments).map((segment) => ({ ...segment })),
+    encoding: state.encoding, assembling: state.assembling,
   });
 }
 
-function handleRenderEvent(evt, eventSender) {
-  switch (evt.type) {
+function handleRenderEvent(event, send) {
+  if (!event || typeof event !== 'object') return;
+  const segmentKey = String(event.segmentIndex);
+  switch (event.type) {
     case 'planning-done':
-      state.totalSegments = evt.totalSegments;
-      state.totalFrames = evt.totalGlobalFrames;
+      if (!Array.isArray(event.segments)) return;
+      state.totalSegments = event.segments.length;
+      state.totalFrames = finite(event.totalGlobalFrames);
       state.phase = 'rendering';
-      evt.segments.forEach(s => {
-        state.segments[String(s.segmentIndex)] = {
-          segmentIndex: s.segmentIndex,
-          status: 'queued',
-          outputStartFrame: s.outputStartFrame,
-          outputEndFrameExclusive: s.outputEndFrameExclusive,
+      for (const segment of event.segments) {
+        state.segments[String(segment.segmentIndex)] = {
+          segmentIndex: segment.segmentIndex, status: 'queued',
+          outputStartFrame: finite(segment.outputStartFrame),
+          outputEndFrameExclusive: finite(segment.outputEndFrameExclusive),
         };
-      });
-      sendProgress(eventSender);
+      }
       break;
-
     case 'segment-status':
-      if (state.segments[String(evt.segmentIndex)]) {
-        state.segments[String(evt.segmentIndex)].status = evt.status;
-      }
-      sendProgress(eventSender);
+      if (state.segments[segmentKey]) state.segments[segmentKey].status = event.status;
       break;
-
+    case 'worker-started':
     case 'worker-progress': {
-      const wid = String(evt.workerId);
-      if (!state.workers[wid]) {
-        state.workers[wid] = { workerId: evt.workerId, segmentIndex: evt.segmentIndex, status: 'rendering' };
-      }
-      // percent 为本段内进度（0-100），localFrames/localTotal 为本段帧计数
-      state.workers[wid].percent = evt.percent;
-      state.workers[wid].localFrames = evt.localFrames;
-      state.workers[wid].localTotal = evt.localTotal;
-      state.workers[wid].elapsed = evt.elapsed;
-      state.workers[wid].eta = evt.eta;
-      state.elapsed = evt.elapsed;
-      state.eta = evt.eta;
-      sendProgress(eventSender);
+      const workerId = event.workerId ?? event.segmentIndex;
+      const key = String(workerId);
+      const previous = state.workers[key];
+      state.workers[key] = {
+        workerId, segmentIndex: event.segmentIndex,
+        status: event.type === 'worker-started' ? 'warming' : 'rendering',
+        percent: Math.max(0, Math.min(100, finite(event.percent, previous?.percent))),
+        localFrames: Math.max(0, finite(event.localFrames ?? event.currentFrames, previous?.localFrames)),
+        localTotal: Math.max(0, finite(event.localTotal ?? event.totalFrames, previous?.localTotal)),
+        elapsed: finite(event.elapsed), eta: finite(event.eta),
+      };
       break;
     }
-
-    case 'encoding-segment': {
-      const segIdx = String(evt.segmentIndex);
-      if (state.segments[segIdx]) {
-        state.segments[segIdx].status = 'encoding';
-      }
-      sendProgress(eventSender);
+    case 'overall-progress':
+      state.phase = 'rendering';
+      state.totalFrames = Math.max(0, finite(event.totalFrames));
+      state.currentFrames = Math.max(0, Math.min(state.totalFrames, finite(event.currentFrames)));
+      state.percent = state.totalFrames > 0 ? Number((state.currentFrames / state.totalFrames * 100).toFixed(1)) : 0;
       break;
-    }
-
-    case 'encoding-segment-done': {
-      const segIdx = String(evt.segmentIndex);
-      if (state.segments[segIdx]) {
-        state.segments[segIdx].status = 'encoded';
-      }
-      sendProgress(eventSender);
+    case 'assembling-progress':
+      state.phase = 'assembling';
+      state.assembling = { current: finite(event.current), total: finite(event.total) };
       break;
-    }
-
-    case 'segment-complete': {
-      const segIdx = String(evt.segmentIndex);
-      if (state.segments[segIdx]) {
-        state.segments[segIdx].status = 'done';
-        state.segments[segIdx].videoPath = evt.videoPath;
-      }
-      if (state.workers[String(evt.segmentIndex)]) {
-        state.workers[String(evt.segmentIndex)].status = 'done';
-      }
-      sendProgress(eventSender);
+    case 'encoding-progress':
+      state.phase = 'encoding';
+      state.encoding = {
+        currentFrames: finite(event.currentFrames), totalFrames: finite(event.totalFrames),
+        percent: Math.max(0, Math.min(100, finite(event.percent))), fps: finite(event.fps),
+        speed: typeof event.speed === 'string' ? event.speed : '',
+        elapsed: finite(event.elapsed), eta: finite(event.eta),
+      };
       break;
-    }
-
-    case 'worker-complete': {
-      const wid = String(evt.workerId);
-      if (state.workers[wid]) state.workers[wid].status = 'done';
+    case 'segment-complete':
+      if (state.segments[segmentKey]) {
+        state.segments[segmentKey].status = 'done';
+        state.segments[segmentKey].videoPath = event.videoPath;
+      }
+      for (const worker of Object.values(state.workers)) {
+        if (worker.segmentIndex === event.segmentIndex) worker.status = 'done';
+      }
       break;
-    }
-
+    case 'worker-complete':
+      if (state.workers[String(event.workerId)]) state.workers[String(event.workerId)].status = 'done';
+      break;
     case 'phase':
-      state.phase = evt.phase;
-      sendProgress(eventSender);
+      if (!PHASES.has(event.phase)) return;
+      state.phase = event.phase;
       break;
-
     case 'orchestrator-complete':
-      state.phase = 'done';
-      state.percent = 100;
-      sendProgress(eventSender);
-      break;
+      // Completion is authoritative only after the process closes successfully.
+      return;
+    default:
+      return;
   }
+  sendProgress(send);
 }
 
-function startRender(params, eventSender) {
-  return new Promise((resolve, reject) => {
-    resetState();
-    const encoder = getRenderEncoderById(params.encoder || DEFAULT_RENDER_ENCODER_ID);
-    const normalizedOutputPath = replaceOutputExtension(params.outputPath || '', encoder.extension);
-    state.outputPath = normalizedOutputPath;
+function numberParam(input, name, fallback, min, max, integer = false) {
+  const value = input[name] === undefined ? fallback : input[name];
+  if (!Number.isFinite(value) || value < min || value > max || (integer && !Number.isInteger(value))) {
+    throw new Error(`Invalid render parameter: ${name}`);
+  }
+  return value;
+}
 
-    const renderPath = path.join(__dirname, '..', 'render.js');
-    const args = [
-      renderPath,
-      `--mode=${params.parallel ? 'orchestrator' : 'single'}`,
-      `--width=${params.width}`,
-      `--height=${params.height}`,
-      `--fps=${params.fps}`,
-      `--output=${normalizedOutputPath}`,
-      `--encoder=${encoder.id}`,
-      `--ttml=${params.ttmlPath}`,
-      `--visible-lines=${params.visibleLines}`,
-      `--align-position=${params.alignPosition}`,
-      `--server-port=${params.serverPort}`,
-      `--server-host=${params.serverHost}`,
-    ];
+function stringParam(value, name, fallback = '') {
+  if (value === undefined) return fallback;
+  if (typeof value !== 'string' || value.includes('\0') || value.length > 8192) {
+    throw new Error(`Invalid render parameter: ${name}`);
+  }
+  return value;
+}
 
-    if (params.parallel) {
-      if (params.concurrency) args.push(`--concurrency=${params.concurrency}`);
-      if (params.overlapMs)   args.push(`--overlap-ms=${params.overlapMs}`);
+function normalizeRenderParams(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Render parameters must be an object');
+  const encoderId = input.encoder ?? DEFAULT_RENDER_ENCODER_ID;
+  if (!RENDER_ENCODERS.some((encoder) => encoder.id === encoderId)) throw new Error('Unknown render encoder');
+  const encoder = getRenderEncoderById(encoderId);
+  const ttmlPath = path.resolve(ROOT, stringParam(input.ttmlPath, 'ttmlPath', './assets/test.ttml'));
+  if (!['.ttml', '.xml'].includes(path.extname(ttmlPath).toLowerCase()) || !fs.existsSync(ttmlPath) || !fs.statSync(ttmlPath).isFile()) {
+    throw new Error(`TTML file does not exist or has an invalid extension: ${ttmlPath}`);
+  }
+  const output = stringParam(input.outputPath, 'outputPath', './output.mov');
+  if (!output.trim()) throw new Error('Output path is required');
+  const outputPath = path.resolve(ROOT, replaceOutputExtension(output, encoder.extension));
+  const serverHost = stringParam(input.serverHost, 'serverHost', 'http://localhost');
+  let host;
+  try { host = new URL(serverHost); } catch (_) { throw new Error('Invalid server host'); }
+  if (!['http:', 'https:'].includes(host.protocol) || host.port || host.username || host.password
+    || host.pathname !== '/' || host.search || host.hash) throw new Error('Server host must be an HTTP origin without a port');
+  for (const key of ['parallel']) {
+    if (input[key] !== undefined && typeof input[key] !== 'boolean') throw new Error(`Invalid render parameter: ${key}`);
+  }
+  const params = {
+    encoder: encoder.id, ttmlPath, outputPath, serverHost: host.origin,
+    parallel: input.parallel ?? false,
+    width: numberParam(input, 'width', 1920, 16, 16384, true),
+    height: numberParam(input, 'height', 1080, 16, 16384, true),
+    fps: numberParam(input, 'fps', 30, 1, 240, true),
+    visibleLines: numberParam(input, 'visibleLines', 1, 1, 10, true),
+    alignPosition: numberParam(input, 'alignPosition', 0.5, 0, 1),
+    serverPort: numberParam(input, 'serverPort', 3000, 1, 65535, true),
+    concurrency: numberParam(input, 'concurrency', Math.min(256, Math.max(1, os.cpus().length)), 1, 256, true),
+    overlapMs: numberParam(input, 'overlapMs', 5000, 0, 3600000),
+    unsungOpacity: numberParam(input, 'unsungOpacity', 0.4, 0, 1),
+    transOpacity: numberParam(input, 'transOpacity', 0.3, 0, 1),
+    offsetX: numberParam(input, 'offsetX', 0, -16384, 16384),
+    offsetY: numberParam(input, 'offsetY', 0, -16384, 16384),
+  };
+  for (const key of ['origFontFamily', 'transFontFamily', 'origFontSize', 'transFontSize', 'origFontWeight', 'transFontWeight', 'origLineHeight', 'transLineHeight']) {
+    params[key] = stringParam(input[key], key);
+  }
+  for (const key of ['stroke', 'shadow']) {
+    const settings = input[key];
+    if (settings !== undefined && (!settings || typeof settings !== 'object' || Array.isArray(settings))) {
+      throw new Error(`Invalid render parameter: ${key}`);
     }
+    if (settings?.enabled !== undefined && typeof settings.enabled !== 'boolean') throw new Error(`Invalid render parameter: ${key}.enabled`);
+  }
+  if (input.stroke?.enabled) {
+    const color = stringParam(input.stroke.color, 'stroke.color', '#000000');
+    if (!/^#(?:[\da-f]{3}|[\da-f]{4}|[\da-f]{6}|[\da-f]{8})$/i.test(color)) throw new Error('Invalid stroke color');
+    params.stroke = { enabled: true, color, width: numberParam(input.stroke, 'width', 3, 0, 100) };
+  }
+  if (input.shadow?.enabled) {
+    params.shadow = {
+      enabled: true,
+      offsetX: numberParam(input.shadow, 'offsetX', 1, -1000, 1000),
+      offsetY: numberParam(input.shadow, 'offsetY', 2, -1000, 1000),
+      blur: numberParam(input.shadow, 'blur', 2, 0, 1000),
+      opacity: numberParam(input.shadow, 'opacity', 0.7, 0, 1),
+    };
+  }
+  return params;
+}
 
-    if (params.origFontFamily)  args.push(`--orig-font-family=${params.origFontFamily}`);
-    if (params.transFontFamily) args.push(`--trans-font-family=${params.transFontFamily}`);
-    if (params.origFontSize)    args.push(`--orig-font-size=${params.origFontSize}`);
-    if (params.transFontSize)   args.push(`--trans-font-size=${params.transFontSize}`);
-    if (params.origFontWeight)  args.push(`--orig-font-weight=${params.origFontWeight}`);
-    if (params.transFontWeight) args.push(`--trans-font-weight=${params.transFontWeight}`);
+function buildRenderArgs(params, tempRoot) {
+  const args = [
+    `--mode=${params.parallel ? 'orchestrator' : 'single'}`,
+    `--width=${params.width}`, `--height=${params.height}`, `--fps=${params.fps}`,
+    `--output=${params.outputPath}`, `--encoder=${params.encoder}`, `--ttml=${params.ttmlPath}`,
+    `--visible-lines=${params.visibleLines}`, `--align-position=${params.alignPosition}`,
+    `--server-port=${params.serverPort}`, `--server-host=${params.serverHost}`, `--temp-root=${tempRoot}`,
+    `--unsung-opacity=${params.unsungOpacity}`, `--trans-opacity=${params.transOpacity}`,
+    `--offset-x=${params.offsetX}`, `--offset-y=${params.offsetY}`,
+  ];
+  if (params.parallel) args.push(`--concurrency=${params.concurrency}`, `--overlap-ms=${params.overlapMs}`);
+  for (const [name, flag] of [
+    ['origFontFamily', 'orig-font-family'], ['transFontFamily', 'trans-font-family'],
+    ['origFontSize', 'orig-font-size'], ['transFontSize', 'trans-font-size'],
+    ['origFontWeight', 'orig-font-weight'], ['transFontWeight', 'trans-font-weight'],
+    ['origLineHeight', 'orig-line-height'], ['transLineHeight', 'trans-line-height'],
+  ]) if (params[name]) args.push(`--${flag}=${params[name]}`);
+  if (params.stroke?.enabled) args.push('--stroke-enabled=1', `--stroke-color=${params.stroke.color}`, `--stroke-width=${params.stroke.width}`);
+  if (params.shadow?.enabled) args.push('--shadow-enabled=1', `--shadow-offset-x=${params.shadow.offsetX}`, `--shadow-offset-y=${params.shadow.offsetY}`, `--shadow-blur=${params.shadow.blur}`, `--shadow-opacity=${params.shadow.opacity}`);
+  return args;
+}
 
-    // Stroke
-    if (params.stroke && params.stroke.enabled) {
-      args.push(`--stroke-enabled=1`);
-      args.push(`--stroke-color=${params.stroke.color}`);
-      args.push(`--stroke-width=${params.stroke.width}`);
-    }
-
-    // Shadow
-    if (params.shadow && params.shadow.enabled) {
-      args.push(`--shadow-enabled=1`);
-      args.push(`--shadow-offset-x=${params.shadow.offsetX}`);
-      args.push(`--shadow-offset-y=${params.shadow.offsetY}`);
-      args.push(`--shadow-blur=${params.shadow.blur}`);
-      args.push(`--shadow-opacity=${params.shadow.opacity}`);
-    }
-
-    renderProcess = spawn('node', args, {
-      cwd: path.join(__dirname, '..'),
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-
-    renderProcess.stdout.on('data', (data) => {
-      const text = data.toString();
-      const lines = text.split('\n').filter(l => l.trim());
-      for (const line of lines) {
-        eventSender('render:log', { message: line.trim() });
-
-        // 结构化事件
-        if (line.startsWith('[render-event]')) {
-          try {
-            const evt = JSON.parse(line.replace('[render-event]', '').trim());
-            handleRenderEvent(evt, eventSender);
-          } catch (_) { /* ignore parse errors */ }
-        }
-
-        // 旧的 progress 日志（向后兼容 single 模式）
-        const match = line.match(legacyProgressRegex);
-        if (match && state.phase !== 'rendering') {
-          // single 模式没有 orchestrator 的结构化事件，降级到旧格式
-          eventSender('render:progress', {
-            overall: {
-              currentFrames: parseInt(match[1], 10),
-              totalFrames: parseInt(match[2], 10),
-              percent: parseFloat(match[3]),
-              elapsed: parseInt(match[4], 10),
-              eta: parseInt(match[5], 10),
-              activeWorkers: 0,
-              completedSegments: 0,
-              totalSegments: 0,
-            },
-            workers: [],
-            segments: [],
-          });
-        }
+function startRender(input, eventSender = () => {}) {
+  if (activeJob) return Promise.resolve({ success: false, error: 'A render is already in progress' });
+  let params;
+  try { params = normalizeRenderParams(input); }
+  catch (error) { return Promise.resolve({ success: false, error: error.message }); }
+  resetState();
+  const outputDirectory = path.dirname(params.outputPath);
+  fs.mkdirSync(outputDirectory, { recursive: true });
+  const tempRoot = fs.mkdtempSync(path.join(outputDirectory, '.amll-render-'));
+  const job = { child: null, tempRoot, cancelled: false, cancellation: null, completion: null };
+  activeJob = job;
+  const send = (channel, data) => {
+    try { eventSender(channel, data); } catch (_) { /* The renderer may have closed. */ }
+  };
+  job.completion = new Promise((resolve) => {
+    let settled = false;
+    let stderrTail = '';
+    const finish = (code, signal, processError) => {
+      if (settled) return;
+      settled = true;
+      // tempRoot is the unique directory created for this job. Never sweep
+      // other render processes' caches when one job is cancelled.
+      try { fs.rmSync(tempRoot, { recursive: true, force: true }); }
+      catch (error) { send('render:log', { message: `Unable to clean render cache: ${error.message}` }); }
+      if (activeJob === job) activeJob = null;
+      if (job.cancelled) {
+        resolve({ success: false, cancelled: true });
+        return;
       }
-    });
-
-    renderProcess.stderr.on('data', (data) => {
-      const text = data.toString();
-      const lines = text.split('\n').filter(l => l.trim());
-      for (const line of lines) {
-        eventSender('render:log', { message: `[stderr] ${line.trim()}` });
+      let error = processError?.message;
+      if (!error && code !== 0) error = `Render process exited (${signal || code})${stderrTail.trim() ? `: ${stderrTail.trim()}` : ''}`;
+      if (!error) {
+        try {
+          const output = fs.statSync(params.outputPath);
+          if (!output.isFile() || output.size === 0) error = 'Render completed without producing a video file';
+        } catch (_) { error = 'Render completed without producing a video file'; }
       }
-    });
-
-    renderProcess.on('exit', (code) => {
-      renderProcess = null;
-      if (code === 0) {
-        state.phase = 'done';
-        eventSender('render:complete', { outputPath: normalizedOutputPath });
-        resolve({ success: true });
-      } else {
+      if (error) {
         state.phase = 'error';
-        eventSender('render:error', { error: `Process exited with code ${code}` });
-        resolve({ success: false, code });
+        for (const worker of Object.values(state.workers)) {
+          if (worker.status !== 'done') worker.status = 'error';
+        }
+        state.activeWorkers = 0;
+        sendProgress(send);
+        send('render:error', { error });
+        resolve({ success: false, code, error });
+      } else {
+        state.phase = 'done';
+        state.currentFrames = state.totalFrames;
+        state.percent = 100;
+        for (const segment of Object.values(state.segments)) segment.status = 'done';
+        for (const worker of Object.values(state.workers)) worker.status = 'done';
+        state.activeWorkers = 0;
+        if (state.encoding) state.encoding = { ...state.encoding, currentFrames: state.encoding.totalFrames, percent: 100, eta: 0 };
+        sendProgress(send);
+        send('render:complete', { outputPath: params.outputPath });
+        resolve({ success: true, outputPath: params.outputPath });
       }
-    });
-
-    renderProcess.on('error', (err) => {
-      renderProcess = null;
-      eventSender('render:error', { error: err.message });
-      reject(err);
-    });
+    };
+    try {
+      job.child = spawnNode(path.join(ROOT, 'render.js'), buildRenderArgs(params, tempRoot), {
+        cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      const stdout = readline.createInterface({ input: job.child.stdout, crlfDelay: Infinity });
+      const stderr = readline.createInterface({ input: job.child.stderr, crlfDelay: Infinity });
+      stdout.on('line', (line) => {
+        if (!line.trim() || job.cancelled) return;
+        send('render:log', { message: line.trim() });
+        if (line.startsWith('[render-event]')) {
+          try { handleRenderEvent(JSON.parse(line.slice('[render-event]'.length).trim()), send); }
+          catch (_) { /* Ignore malformed child output without losing subsequent lines. */ }
+        }
+      });
+      stderr.on('line', (line) => {
+        stderrTail = (stderrTail + '\n' + line).slice(-4096);
+        if (!job.cancelled && line.trim()) send('render:log', { message: `[stderr] ${line.trim()}` });
+      });
+      job.child.once('error', (error) => {
+        // Spawn failures have no running child to wait for. Other errors are
+        // reported by close, after the streams and process are actually done.
+        if (!job.child.pid) finish(null, null, error);
+        else stderrTail = (stderrTail + '\n' + error.message).slice(-4096);
+      });
+      job.child.once('close', (code, signal) => finish(code, signal));
+      sendProgress(send);
+    } catch (error) { finish(null, null, error); }
   });
+  return job.completion;
 }
 
 function cancelRender() {
-  if (renderProcess && !renderProcess.killed) {
-    // Windows: taskkill /F /T 可杀死整棵进程树（Orchestrator + 所有 Worker + 服务器）
-    if (process.platform === 'win32') {
-      try {
-        execSync(`taskkill /F /T /PID ${renderProcess.pid}`, { stdio: 'ignore' });
-      } catch (_) { /* ignore */ }
-    } else {
-      renderProcess.kill('SIGTERM');
-      setTimeout(() => {
-        if (renderProcess && !renderProcess.killed) {
-          renderProcess.kill('SIGKILL');
-        }
-      }, 5000);
-    }
-
-    // Clean up temp render job directories
-    try {
-      const tempBase = path.join(__dirname, '..', 'temp');
-      if (fs.existsSync(tempBase)) {
-        const dirs = fs.readdirSync(tempBase).filter(d => d.startsWith('render-job-'));
-        for (const d of dirs) {
-          try { fs.rmSync(path.join(tempBase, d), { recursive: true }); } catch (_) {}
-        }
-      }
-    } catch (_) { /* ignore cleanup errors */ }
-
-    // Legacy frames_cache cleanup
-    const frameDir = path.join(__dirname, '..', 'frames_cache');
-    try { if (fs.existsSync(frameDir)) fs.rmSync(frameDir, { recursive: true }); } catch (_) {}
-  }
+  const job = activeJob;
+  if (!job) return Promise.resolve({ success: true, cancelled: false });
+  if (job.cancellation) return job.cancellation;
+  job.cancelled = true;
+  job.cancellation = (async () => {
+    await terminateProcessTree(job.child);
+    await job.completion;
+    return { success: true, cancelled: true };
+  })();
+  return job.cancellation;
 }
 
 function isRendering() {
-  return renderProcess !== null && !renderProcess.killed;
+  return activeJob !== null;
 }
 
-module.exports = { startRender, cancelRender, isRendering };
+module.exports = { startRender, cancelRender, isRendering, normalizeRenderParams };

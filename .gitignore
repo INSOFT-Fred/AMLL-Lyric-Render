@@ -8,5 +8,17 @@ temp/
 *.mkv
 *.mp4
 .vite/
-assets/
-.claude/worktrees/
+# Keep bundled defaults under version control; ignore personal inputs.
+assets/*
+!assets/orig-font.otf
+!assets/trans-font.ttf
+!assets/test.ttml
+.claude/
+*.log
+*.tsbuildinfo
+coverage/
+build/
+.amll-render-*/
+amll-render-job-*/
+.amll-encode-*/
+.amll-publish-*

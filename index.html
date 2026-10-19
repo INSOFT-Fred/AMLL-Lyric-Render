@@ -38,8 +38,10 @@
       overflow: hidden;
     }
 
-    /* app 容器：填满视口 */
+    /* app 容器：绝对定位，位置/尺寸由 resizeMask 按 offsetX/offsetY 参数控制 */
     #app {
+      position: absolute;
+      top: 0; left: 0;
       width: 100%; height: 100%;
       background: transparent !important;
     }
@@ -81,11 +83,28 @@
       overflow: visible !important;
     }
 
-    .FmKaba_lyricMainLine > span,
-    .FmKaba_lyricMainLine span.FmKaba_emphasizeWrapper,
-    .FmKaba_lyricMainLine span.FmKaba_emphasize {
-      padding-bottom: calc(1em + var(--amll-descender-bleed, 1.25em)) !important;
-      margin-bottom: calc(-1em - var(--amll-descender-bleed, 1.25em)) !important;
+    /* mask-image 实际挂在更内层的逐字 span 上。不能给这些元素增加 padding：
+       AMLL 会把 padding 纳入水平渐变的宽度和位移计算，导致首字母提前高亮、
+       汉字半亮或末词暂时消失。这里不改变任何盒模型，只让水平渐变沿 Y 轴
+       重复，并解除 mask 的 border-box 裁剪，使下降部也使用同一时刻的遮罩。 */
+    .FmKaba_lyricMainLine span[style*="mask-image"] {
+      mask-repeat: repeat-y !important;
+      mask-clip: no-clip !important;
+      -webkit-mask-repeat: repeat-y !important;
+    }
+
+    /* 翻译行不得形成盖住原文的绘制层。即使自定义行高让两者绘制盒靠近，
+       原文也始终在透明的翻译层上方，二者自身均不引入背景。 */
+    .FmKaba_lyricMainLine {
+      position: relative;
+      z-index: 1;
+      background: transparent !important;
+    }
+
+    .FmKaba_lyricSubLine {
+      position: relative;
+      z-index: 0;
+      background: transparent !important;
     }
 
     /* 单行模式仍保留 AMLL 原生间奏占位的高度/滚动动画，但隐藏圆点。 */
@@ -122,7 +141,6 @@
     /* ---------- 白色文字 ---------- */
     .amll-lyric-player {
       --amll-lp-color: white;
-      --amll-descender-bleed: 1.25em;
     }
 
     /* ---------- 错误浮层 ---------- */
@@ -194,21 +212,33 @@
   <script type="module">
     // ======== URL 参数解析 ========
     const urlParams            = new URLSearchParams(window.location.search);
-    const mode                 = urlParams.get("mode") || "render";
-    const visibleLines         = parseInt(urlParams.get("visibleLines"), 10) || 3;
+    const isPreview            = urlParams.get("preview") === "1";
+    const visibleLines         = Math.min(10, Math.max(1, Math.trunc(parseFloatOr(urlParams.get("visibleLines"), 3))));
     const ttmlQueryPath        = urlParams.get("ttmlPath") || "";
-    const alignPosition        = parseFloat(urlParams.get("alignPosition")) || 0.5;
-    const tailHoldMs           = parseInt(urlParams.get("tailHoldMs"), 10) || 3000;
+    const alignPosition        = Math.min(1, Math.max(0, parseFloatOr(urlParams.get("alignPosition"), 0.5)));
+    const tailHoldMs           = Math.max(0, parseFloatOr(urlParams.get("tailHoldMs"), 3000));
+
+    function parseFloatOr(value, fallback) {
+      var v = parseFloat(value);
+      return Number.isFinite(v) ? v : fallback;
+    }
 
     // ======== DOM 引用 ========
     const errorEl = document.getElementById("error-overlay");
     const appEl   = document.getElementById("app");
     document.body.dataset.visibleLines = String(visibleLines);
     function showError(msg) {
+      window.__amllReady = false;
+      window.__amllError = String(msg);
       errorEl.textContent = msg;
       errorEl.style.display = "block";
       console.error(msg);
     }
+
+    window.addEventListener("error", function(event) { showError(event.message || "页面加载失败"); });
+    window.addEventListener("unhandledrejection", function(event) {
+      showError(String(event.reason && event.reason.message || event.reason || "页面初始化失败"));
+    });
 
     // ======== 阴影拦截器 ========
     // AMLL 通过 Web Animations API 在活跃字符 span 上写入白色光晕 textShadow，
@@ -233,6 +263,38 @@
         return _orig.call(this, keyframes, opts);
       };
     })();
+
+    // ======== 未唱到文字遮罩透明度 ========
+    // AMLL 在 LyricLineEl.updateMaskAlphaTargets 中硬编码暗遮罩透明度：
+    // 焦点行未唱部分 0.4、非焦点行整行 0.2。这里按 用户值/0.4 的比例
+    // 缩放暗遮罩，保持焦点行与非焦点行之间的层次关系不变。
+    var AMLL_DEFAULT_UNSUNG_ALPHA = 0.4;
+    var __amllUnsungAlpha = AMLL_DEFAULT_UNSUNG_ALPHA;
+
+    function patchUnsungMaskAlpha(player) {
+      // LyricLineEl 未导出，需从已创建的行实例上取原型；须在 setLyricLines 之后调用
+      var groups = player.currentLyricGroups || [];
+      for (var i = 0; i < groups.length; i++) {
+        var line = groups[i] && groups[i].mainLine;
+        if (!line) continue;
+        var proto = Object.getPrototypeOf(line);
+        if (typeof proto.updateMaskAlphaTargets !== "function") return;
+        if (!proto.__amllOrigUpdateMaskAlphaTargets) {
+          proto.__amllOrigUpdateMaskAlphaTargets = proto.updateMaskAlphaTargets;
+          proto.updateMaskAlphaTargets = function (scale) {
+            proto.__amllOrigUpdateMaskAlphaTargets.call(this, scale);
+            var ratio = __amllUnsungAlpha / AMLL_DEFAULT_UNSUNG_ALPHA;
+            if (ratio === 1) return;
+            var dark = this.targetDarkAlpha;
+            var scaled = Math.min(1, dark * ratio);
+            // SOLID 模式下整行亮暗遮罩取同一值，需同步缩放，否则行内出现明暗分界
+            if (this.targetBrightAlpha === dark) this.targetBrightAlpha = scaled;
+            this.targetDarkAlpha = scaled;
+          };
+        }
+        return;
+      }
+    }
 
     function cssQuote(value) {
       return '"' + String(value)
@@ -291,17 +353,6 @@
     function formatFontFamilyValue(value) {
       if (!value) return "";
       return String(value).indexOf(",") === -1 ? cssQuote(value) : String(value);
-    }
-
-    function getDescenderBleedPx(player) {
-      var base = player && player.baseFontSize ? player.baseFontSize : 48;
-      var raw = "";
-      try {
-        raw = getComputedStyle(player.element).getPropertyValue("--amll-descender-bleed").trim();
-      } catch (_) {}
-      var em = parseFloat(raw);
-      if (!Number.isFinite(em)) em = 1.25;
-      return Math.ceil(base * em);
     }
 
     function setSingleLineInterludeHeight(player, rowH, blankLineH) {
@@ -383,8 +434,32 @@
     }
 
     function createFrameClock(player) {
-      var lastTime = NaN;
       var lastDelta = 16;
+      var transitionStarts = new WeakMap();
+
+      // CSS opacity/filter 过渡也必须使用歌词时钟，否则截图速度会改变动画进度。
+      function syncCssTransitions(timeMs, settle, preserveTime) {
+        var animations = document.getAnimations();
+        for (var i = 0; i < animations.length; i++) {
+          var animation = animations[i];
+          if (!(animation instanceof CSSTransition)) continue;
+          if (settle) {
+            animation.finish();
+            continue;
+          }
+          var startedAt = transitionStarts.get(animation);
+          if (preserveTime) {
+            startedAt = timeMs - (Number(animation.currentTime) || 0);
+            transitionStarts.set(animation, startedAt);
+          }
+          if (startedAt === undefined) {
+            startedAt = timeMs;
+            transitionStarts.set(animation, startedAt);
+          }
+          animation.pause();
+          animation.currentTime = Math.max(0, timeMs - startedAt);
+        }
+      }
 
       function findInterlude(timeMs) {
         var groups = player.currentLyricGroups || [];
@@ -448,8 +523,7 @@
         }
       }
 
-      function sync(timeMs, msPerFrame, opts) {
-        opts = opts || {};
+      function sync(timeMs, msPerFrame, preserveCssTime) {
         var delta = Number.isFinite(msPerFrame) && msPerFrame > 0 ? msPerFrame : lastDelta;
 
         player.setCurrentTime(timeMs, true);
@@ -457,197 +531,20 @@
         player.update(delta);
         stabilizeInterludeDots(timeMs, 0);
         freezeLyricAnimations(timeMs);
-        lastTime = timeMs;
+        syncCssTransitions(timeMs, false, preserveCssTime);
         lastDelta = delta;
       }
 
-      function reset(timeMs) {
-        lastTime = Number.isFinite(timeMs) ? timeMs : NaN;
-      }
-
-      return { sync: sync, reset: reset };
+      return { sync: sync, settleTransitions: function(timeMs) { syncCssTransitions(timeMs, true); } };
     }
 
-    if (mode === "preview") {
-      // ════════════════════════════════════════════════════
-      //  预览模式 — AMLL LyricPlayer + letterbox 遮罩
-      // ════════════════════════════════════════════════════
-      const { LyricPlayer, LayoutAlignAnchor } = await import("@applemusic-like-lyrics/core");
-
-      // 预览使用灰底，让阴影可见（CSS 中有 !important，必须用 setProperty 覆盖）
-      document.body.style.setProperty("background", "#2a2a2f", "important");
-      appEl.style.setProperty("background", "#2a2a2f", "important");
-      appEl.style.overflow = "hidden";
-
-      var topBar = document.getElementById("top-mask-bar");
-      var bottomBar = document.getElementById("bottom-mask-bar");
-
-      // 10 行样本歌词（每行 ~2s，总长 20s）
-      function makeLine(words, trans, s, e) {
-        var w = [];
-        var len = words.length;
-        var dur = (e - s) / len;
-        for (var i = 0; i < len; i++) {
-          w.push({ word: words[i], startTime: s + i * dur, endTime: s + (i + 1) * dur });
-        }
-        return { words: w, translatedLyric: trans, romanLyric: "", startTime: s, endTime: e, isBG: false, isDuet: false };
-      }
-
-      var SAMPLE_LINES = [
-        makeLine(["桜","の","花","びらが","舞","い","降","りる"," ","Spring"," ","breeze"], "樱花花瓣飘落 春风拂面", 0, 2000),
-        makeLine(["君","と","歩","いた","この","道"," ","Memories"," ","remain"], "与你走过的这条路 回忆留存", 2000, 4000),
-        makeLine(["夜空","に","輝","く"," ","Starlight"," ","symphony"], "夜空中闪耀 星光交响曲", 4000, 6000),
-        makeLine(["遠","く","響","く","鐘","の","音"," ","Melody"," ","of"," ","dawn"], "远方回响的钟声 拂晓旋律", 6000, 8000),
-        makeLine(["虹","を","渡","る","鳥","たち"," ","Wings"," ","of"," ","Destiny"], "横跨彩虹的鸟儿 命运之翼", 8000, 10000),
-        makeLine(["時","に","流","されぬ","心"," ","Eternal"," ","flame"], "不为时光流逝的心 永恒之火", 10000, 12000),
-        makeLine(["静寂","の","森","に","月明","かり"," ","Silent"," ","night"], "寂静森林中的月光 静谧之夜", 12000, 14000),
-        makeLine(["波音","が","奏","でる"," ","Rhythm"," ","of"," ","life"], "海浪声奏响 生命节拍", 14000, 16000),
-        makeLine(["夢","の","続","きを","探","して"," ","Endless"," ","journey"], "寻找梦的延续 无尽旅程", 16000, 18000),
-        makeLine(["明日","へと","続く","道"," ","Promise"," ","land"], "通往明天的道路 应许之地", 18000, 20000),
-      ];
-
-      var currentVisLines = visibleLines;
-      var staticTime = 9000; // 第 5 行中间，该行为"当前焦点行"
-
-      var player = new LyricPlayer();
-      player.element.style.background = "#2a2a2f";
-      player.element.style.mixBlendMode = "normal";
-      appEl.appendChild(player.element);
-      var frameClock = createFrameClock(player);
-
-      function settleSprings(frames) {
-        frames = frames || 60;
-        for (var i = 0; i < frames; i++) player.update(16);
-      }
-
-      function getRowHeight() {
-        // 取所有行 wrapper 的最大高度，防止焦点行因缩放/加粗而更高时被裁切
-        var wrappers = document.querySelectorAll(".FmKaba_lyricLineWrapper");
-        var maxH = 0;
-        for (var i = 0; i < wrappers.length; i++) {
-          if (wrappers[i].dataset.amllBlankInterlude === "1") continue;
-          maxH = Math.max(maxH, wrappers[i].offsetHeight);
-        }
-        return maxH || (player.baseFontSize || 48) * 1.2 * 1.7;
-      }
-
-      function updateMaskBars() {
-        var lineH = getRowHeight();
-        var rowH = lineH; // 可见窗口按真实行距裁切；descender 余量由词内 bleed 处理
-        setSingleLineInterludeHeight(player, rowH, lineH);
-        var viewportH = window.innerHeight;
-        var visibleH = currentVisLines * rowH;
-
-        // 焦点行（第 5 行，0-indexed=4）的顶边
-        var focusRowTop = (viewportH - rowH) / 2;
-
-        // 焦点行上方显示的完整行数：偶数时下方多一行
-        var rowsAbove = Math.floor((currentVisLines - 1) / 2);
-
-        // 可见窗口顶边对齐行边界
-        var visibleTop = focusRowTop - rowsAbove * rowH;
-        visibleTop = Math.max(0, visibleTop);
-        if (visibleTop + visibleH > viewportH) {
-          visibleTop = viewportH - visibleH;
-        }
-
-        topBar.style.height = visibleTop + "px";
-        bottomBar.style.height = (viewportH - visibleTop - visibleH) + "px";
-      }
-
-      // 初始化：全视口渲染，对齐固定为居中
-      player.setLyricLines(withSingleLineBlankInterludes(SAMPLE_LINES));
-      player.setAlignAnchor(LayoutAlignAnchor.Center);
-      player.setAlignPosition(0.5); // 固定：焦点行始终在视口中央
-      await player.calcLayout(true, true);
-      markBlankInterludeWrappers(player);
-      updateMaskBars();
-      await player.calcLayout(true, true);
-      markBlankInterludeWrappers(player);
-
-      player.setCurrentTime(staticTime, true);
-      frameClock.reset(staticTime);
-      settleSprings(60);
-
-      // 初始遮罩
-      updateMaskBars();
-      window.addEventListener("resize", function() { requestAnimationFrame(updateMaskBars); });
-
-      // 暴露接口
-      window.__amllStartTime = 0;
-      window.__amllReady = true;
-      window.__amllPauseAutoPlay = function() {};
-      window.__amllResumeAutoPlay = function() {};
-      window.__amllRenderFrame = function(timeMs) {
-        frameClock.sync(timeMs, 16);
-      };
-
-      window.__amllApplySettings = async function(settings) {
-        // 字体 CSS 覆盖
-        var styleEl = document.getElementById("__amll-dynamic-overrides");
-        if (!styleEl) {
-          styleEl = document.createElement("style");
-          styleEl.id = "__amll-dynamic-overrides";
-          document.head.appendChild(styleEl);
-        }
-        var sel1 = ".FmKaba_lyricLine > :nth-child(1),.FmKaba_lyricBgLine > :nth-child(1),.FmKaba_lyricDuetLine > :nth-child(1)";
-        var sel2 = ".FmKaba_lyricLine > :nth-child(2),.FmKaba_lyricBgLine > :nth-child(2),.FmKaba_lyricDuetLine > :nth-child(2)";
-        var origFamily = resolveFontFamily(settings.origFontFamily);
-        var transFamily = resolveFontFamily(settings.transFontFamily);
-        var rules = [];
-        if (settings.origFontSize)   rules.push(sel1 + "{font-size:" + settings.origFontSize + "!important}");
-        if (settings.origFontWeight) rules.push(sel1 + "{font-weight:" + settings.origFontWeight + "!important}");
-        if (origFamily) rules.push(sel1 + "{font-family:" + formatFontFamilyValue(origFamily) + "!important}");
-        if (settings.transFontSize)   rules.push(sel2 + "{font-size:" + settings.transFontSize + "!important}");
-        if (settings.transFontWeight) rules.push(sel2 + "{font-weight:" + settings.transFontWeight + "!important}");
-        if (transFamily) rules.push(sel2 + "{font-family:" + formatFontFamilyValue(transFamily) + "!important}");
-
-        // 描边特效
-        if (settings.stroke && settings.stroke.enabled) {
-          var strokeRule = "-webkit-text-stroke:" + settings.stroke.width + "px " + settings.stroke.color + " !important";
-          var strokeSelector = ".FmKaba_lyricLine,.FmKaba_lyricBgLine,.FmKaba_lyricDuetLine";
-          rules.push(strokeSelector + "{" + strokeRule + "}");
-        }
-
-        // 阴影：CSS text-shadow 用于非激活文字（渲染在填充层之下，不影响文字内部颜色）；
-        // 激活字符的 text-shadow 被 AMLL Web Animation 覆盖，由顶部拦截器在动画关键帧
-        // 中追加黑色阴影，确保两者共存。
-        if (settings.shadow && settings.shadow.enabled) {
-          var sh = settings.shadow;
-          __amllShadowParams = { opacity: sh.opacity, offsetX: sh.offsetX, offsetY: sh.offsetY, blur: sh.blur };
-          var coreShadow = "0 0 1px rgba(0,0,0," + sh.opacity + ")";
-          var mainShadow = sh.offsetX + "px " + sh.offsetY + "px " + sh.blur + "px rgba(0,0,0," + sh.opacity + ")";
-          var shadowRule = "text-shadow:" + coreShadow + "," + mainShadow + " !important";
-          var shadowSelector = ".FmKaba_lyricLine,.FmKaba_lyricBgLine,.FmKaba_lyricDuetLine";
-          rules.push(shadowSelector + "{" + shadowRule + "}");
-        } else {
-          __amllShadowParams = null;
-        }
-
-        styleEl.textContent = rules.join("\n");
-
-        // 可见行数（只改遮罩，不动歌词）
-        if (typeof settings.visibleLines === "number") {
-          currentVisLines = settings.visibleLines;
-          document.body.dataset.visibleLines = String(currentVisLines);
-        }
-
-        // 字体变化后重算布局 + 稳定 springs + 更新遮罩
-        await ensureFontsLoaded([origFamily, transFamily, "AMLL-Orig", "AMLL-Trans"]);
-        player.calcLayout(true, true).then(function() {
-          markBlankInterludeWrappers(player);
-          player.setCurrentTime(staticTime, true);
-          frameClock.reset(staticTime);
-          settleSprings(60);
-          updateMaskBars();
-        });
-      };
-
-      console.log("[amll] preview mode ready (letterbox)");
-    } else {
+    // 渲染 / 预览共用同一条渲染管线：GUI 预览通过 preview=1 打开本页，
+    // 保证预览与最终渲染样式逐像素一致（所见即所得）。
+    {
       // ════════════════════════════════════════════════════
       //  渲染模式 — 加载 AMLL 引擎 + TTML
       // ════════════════════════════════════════════════════
+      try {
       const [{ LyricPlayer, LayoutAlignAnchor }, { parseTTML }] = await Promise.all([
         import("@applemusic-like-lyrics/core"),
         import("@applemusic-like-lyrics/ttml"),
@@ -657,16 +554,24 @@
       const transFontSize     = urlParams.get("transFontSize") || "";
       const origFontWeight    = urlParams.get("origFontWeight") || "";
       const transFontWeight   = urlParams.get("transFontWeight") || "";
+      const origLineHeight    = urlParams.get("origLineHeight") || "";
+      const transLineHeight   = urlParams.get("transLineHeight") || "";
       const origFontFamily    = urlParams.get("origFontFamily") || "";
       const transFontFamily   = urlParams.get("transFontFamily") || "";
       const strokeEnabled     = urlParams.get("strokeEnabled") === "1";
       const strokeColor       = urlParams.get("strokeColor") || "#000000";
-      const strokeWidth       = parseFloat(urlParams.get("strokeWidth")) || 3;
+      const strokeWidth       = Math.max(0, parseFloatOr(urlParams.get("strokeWidth"), 3));
       const shadowEnabled     = urlParams.get("shadowEnabled") === "1";
-      const shadowOffsetX     = parseFloat(urlParams.get("shadowOffsetX")) || 1;
-      const shadowOffsetY     = parseFloat(urlParams.get("shadowOffsetY")) || 2;
-      const shadowBlur        = parseFloat(urlParams.get("shadowBlur")) || 2;
-      const shadowOpacity     = parseFloat(urlParams.get("shadowOpacity")) || 0.7;
+      const shadowOffsetX     = parseFloatOr(urlParams.get("shadowOffsetX"), 1);
+      const shadowOffsetY     = parseFloatOr(urlParams.get("shadowOffsetY"), 2);
+      const shadowBlur        = Math.max(0, parseFloatOr(urlParams.get("shadowBlur"), 2));
+      const shadowOpacity     = Math.min(1, Math.max(0, parseFloatOr(urlParams.get("shadowOpacity"), 0.7)));
+      const unsungOpacity     = Math.min(1, Math.max(0, parseFloatOr(urlParams.get("unsungOpacity"), AMLL_DEFAULT_UNSUNG_ALPHA)));
+      const transOpacity      = Math.min(1, Math.max(0, parseFloatOr(urlParams.get("transOpacity"), 0.3)));
+      // 可见区域在画布上的偏移（px）。X 偏移会等量压缩排版宽度，Y 偏移会被钳制，
+      // 二者都保证字幕行完整显示在画布内。
+      const offsetX           = parseFloatOr(urlParams.get("offsetX"), 0);
+      const offsetY           = parseFloatOr(urlParams.get("offsetY"), 0);
 
       // Inject dynamic CSS
       const overrides = [];
@@ -679,8 +584,15 @@
       if (transFontSize)  overrides.push(sel2 + "{font-size:" + transFontSize + "!important}");
       if (origFontWeight) overrides.push(sel1 + "{font-weight:" + origFontWeight + "!important}");
       if (transFontWeight)overrides.push(sel2 + "{font-weight:" + transFontWeight + "!important}");
+      if (origLineHeight) overrides.push(sel1 + "{line-height:" + origLineHeight + "!important}");
+      if (transLineHeight)overrides.push(sel2 + "{line-height:" + transLineHeight + "!important}");
       if (resolvedOrigFamily) overrides.push(sel1 + "{font-family:" + formatFontFamilyValue(resolvedOrigFamily) + "!important}");
       if (resolvedTransFamily)overrides.push(sel2 + "{font-family:" + formatFontFamilyValue(resolvedTransFamily) + "!important}");
+
+      // 翻译行透明度（AMLL 原生 .FmKaba_lyricSubLine 为 0.3，纯样式表规则，可直接覆盖；
+      // 罗马音行同类名但已被 display:none 隐藏，不受影响）
+      __amllUnsungAlpha = unsungOpacity;
+      overrides.push(".FmKaba_lyricSubLine{opacity:" + transOpacity + " !important}");
 
       if (strokeEnabled) {
         overrides.push(allTextSel + "{-webkit-text-stroke:" + strokeWidth + "px " + strokeColor + " !important}");
@@ -696,7 +608,6 @@
         document.head.appendChild(s);
       }
 
-      try {
         var player = new LyricPlayer();
         player.element.style.background = "transparent";
         player.element.style.mixBlendMode = "normal";
@@ -704,6 +615,12 @@
         var frameClock = createFrameClock(player);
 
         function resizeMask() {
+          // 水平偏移：钳制在画布内，并等量压缩可用排版宽度，
+          // AMLL 会按新宽度换行/缩放，保证行内容不越出右边界
+          var x = Math.min(Math.max(0, offsetX), Math.max(0, window.innerWidth - 50));
+          appEl.style.left = x + "px";
+          appEl.style.width = (window.innerWidth - x) + "px";
+
           var wrappers = document.querySelectorAll(".FmKaba_lyricLineWrapper");
           var maxH = 0;
           for (var i = 0; i < wrappers.length; i++) {
@@ -713,7 +630,12 @@
           var lineH = maxH || (player.baseFontSize || 48) * 1.2 * 1.7;
           var rowH = lineH; // 可见窗口按真实行距裁切；descender 余量由词内 bleed 处理
           setSingleLineInterludeHeight(player, rowH, lineH);
-          appEl.style.height = (visibleLines * rowH) + "px";
+          var boxH = visibleLines * rowH;
+          appEl.style.height = boxH + "px";
+
+          // 垂直偏移：钳制到 [0, 画布高 - 可见框高]，保证所有可见行完整显示
+          var y = Math.min(Math.max(0, offsetY), Math.max(0, window.innerHeight - boxH));
+          appEl.style.top = y + "px";
         }
 
         var ttmlApiUrl = ttmlQueryPath ? "/api/ttml?path=" + encodeURIComponent(ttmlQueryPath) : "/api/ttml";
@@ -724,6 +646,7 @@
         if (!parsed.lines || !parsed.lines.length) throw new Error("TTML parse returned empty");
 
         player.setLyricLines(withSingleLineBlankInterludes(parsed.lines));
+        patchUnsungMaskAlpha(player);
         player.setAlignAnchor(LayoutAlignAnchor.Center);
         player.setAlignPosition(alignPosition);
         await ensureFontsLoaded([resolvedOrigFamily, resolvedTransFamily, "AMLL-Orig", "AMLL-Trans"]);
@@ -733,20 +656,96 @@
         await player.calcLayout(true, true);
         markBlankInterludeWrappers(player);
 
+        // ── 原文/翻译行间距计算 ──
+        // 某些字体的 j/y/g 等下降部会画到文本行盒之外，翻译行紧贴排布时会与之重叠。
+        // 注意不能用元素 border box 测间隙：AMLL 的词 span 自带 1em padding
+        // 与负 margin，主行元素的 bottom 远低于文字实际位置。因此用文本节点
+        // 的 Range 矩形（纯文本行盒，不受 span padding 影响）定位基线：
+        //   基线 = 文本行盒底 - 字体盒下伸(fontBoundingBoxDescent)
+        //   最深字形底 = 基线 + 探针字形实际下伸(actualBoundingBoxDescent)
+        // 若最深字形底越过翻译行文本顶部，则给翻译行加 margin-top 后重排。
+        // 只在初始化阶段执行一次，纯布局改动，不涉及时间推进逻辑。
+        function findTextNode(root) {
+          var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
+          var node;
+          while ((node = walker.nextNode())) {
+            if (node.textContent && node.textContent.trim()) return node;
+          }
+          return null;
+        }
+
+        async function applySublineClearance() {
+          var lineEls = document.querySelectorAll(".FmKaba_lyricLine, .FmKaba_lyricBgLine, .FmKaba_lyricDuetLine");
+          var mainEl = null, subEl = null;
+          for (var i = 0; i < lineEls.length; i++) {
+            var candMain = lineEls[i].children[0];
+            var candSub = lineEls[i].children[1];
+            if (candMain && candSub && candSub.textContent && candSub.textContent.trim() && candSub.offsetHeight > 0) {
+              mainEl = candMain;
+              subEl = candSub;
+              break;
+            }
+          }
+          if (!mainEl || !subEl) return; // 无翻译行，无需处理
+
+          var mainText = findTextNode(mainEl);
+          var subText = findTextNode(subEl);
+          if (!mainText || !subText) return;
+
+          var range = document.createRange();
+          range.selectNodeContents(mainText);
+          var mainRect = range.getBoundingClientRect();
+          range.selectNodeContents(subText);
+          var subRect = range.getBoundingClientRect();
+          if (!mainRect.height || !subRect.height) return;
+
+          var cs = getComputedStyle(mainText.parentElement || mainEl);
+          var ctx = document.createElement("canvas").getContext("2d");
+          ctx.font = cs.fontWeight + " " + cs.fontSize + " " + cs.fontFamily;
+          // 固定探针：拉丁最深下降部字符（与歌词内容无关，保证渲染/预览一致）
+          var probe = ctx.measureText("jgypq");
+          if (typeof probe.fontBoundingBoxDescent !== "number") return;
+
+          // AMLL 会给行 wrapper 加 transform 缩放（非焦点行 <1），DOM 矩形是缩放后的，
+          // canvas 度量是未缩放的。用「文本矩形高 / 字体盒高」推出实际缩放并归一化，
+          // margin 作用于布局坐标（不受 transform 影响），所以差值要除回缩放。
+          var fontBoxH = probe.fontBoundingBoxAscent + probe.fontBoundingBoxDescent;
+          var scale = fontBoxH > 0 ? mainRect.height / fontBoxH : 1;
+          if (!(scale > 0.05 && scale < 20)) scale = 1;
+
+          var baseline = mainRect.bottom - probe.fontBoundingBoxDescent * scale;
+          var worstGlyphBottom = baseline + (probe.actualBoundingBoxDescent || 0) * scale;
+          var needPx = Math.ceil((worstGlyphBottom - subRect.top) / scale + 2);
+          if (needPx <= 2) return; // 只有确有重叠风险才补间距，避免默认排版被无谓改变
+
+          var styleEl = document.createElement("style");
+          styleEl.id = "__amll-subline-clearance";
+          styleEl.textContent = ".FmKaba_lyricSubLine{margin-top:" + needPx + "px !important}";
+          document.head.appendChild(styleEl);
+          console.log("[amll] subline clearance +" + needPx + "px (glyph bottom " +
+            worstGlyphBottom.toFixed(1) + " > sub top " + subRect.top.toFixed(1) + ")");
+
+          await player.calcLayout(true, true);
+          markBlankInterludeWrappers(player);
+          resizeMask();
+          await player.calcLayout(true, true);
+          markBlankInterludeWrappers(player);
+        }
+
         var autoPlayPaused = true;
         window.__amllPauseAutoPlay = function() { autoPlayPaused = true; };
         window.__amllResumeAutoPlay = function() { autoPlayPaused = false; };
 
-        var startTime = parsed.lines[0].startTime;
-        var endTime = parsed.lines[parsed.lines.length - 1].endTime;
+        var startTime = parsed.lines.reduce(function(start, line) { return Math.min(start, line.startTime); }, Infinity);
+        var endTime = parsed.lines.reduce(function(end, line) { return Math.max(end, line.endTime); }, startTime);
         var realStart = performance.now();
-        var initialResizeDone = false;
-        var readySignaled = true;
 
         player.setCurrentTime(startTime, true);
-        frameClock.reset(startTime);
         player.update(16);
         resizeMask();
+        // 在定位到歌词起点后的稳定布局上测量行距（与实际观感状态一致），
+        // 这一步只注入静态 CSS 并重排，不改变任何时间状态
+        await applySublineClearance();
         window.addEventListener("resize", resizeMask);
 
         window.__amllStartTime = startTime;
@@ -757,59 +756,123 @@
         window.__amllWarmup = async function(timeMs, msPerFrame) {
           var delta = msPerFrame || 16;
           player.setCurrentTime(timeMs, true);
-          frameClock.reset(timeMs);
           await player.calcLayout(false, true);
           markBlankInterludeWrappers(player);
           var steps = Math.ceil(2000 / delta);
           for (var i = 0; i < steps; i++) player.update(delta);
           resizeMask();
+          frameClock.settleTransitions(timeMs);
           return new Promise(function(r) { requestAnimationFrame(r); });
         };
         window.__amllReady = true;
 
-        function tick() {
-          if (!autoPlayPaused) {
-            var elapsed = performance.now() - realStart;
-            var t = startTime + elapsed;
-            if (t > endTime + tailHoldMs) {
-              realStart = performance.now();
-              t = startTime;
-            }
-            player.setCurrentTime(t);
-            player.update(16);
+        // ── 预览控制器（仅 preview=1 时启用，不影响渲染路径） ──
+        if (isPreview) {
+          var previewEndMs = endTime + tailHoldMs;
+          var previewPausedAt = startTime;
+          var previewShouldPlay = true;
+          var previewSeeking = false;
+          var previewSeekGeneration = 0;
 
-            if (!initialResizeDone && player.baseFontSize > 0 && document.querySelector(".FmKaba_lyricLineWrapper")) {
+          // frameClock.sync 会把逐字 WebAnimation 全部 pause 以定帧；
+          // 恢复播放前需要重新 play，否则动画停在暂停帧。
+          function resumeLineAnimations(line) {
+            if (!line || !line.splittedWords) return;
+            for (var i = 0; i < line.splittedWords.length; i++) {
+              var word = line.splittedWords[i];
+              var anims = (word.elementAnimations || []).concat(word.maskAnimations || []);
+              for (var j = 0; j < anims.length; j++) {
+                try { anims[j].play(); } catch (_) {}
+              }
+            }
+          }
+          function resumeAllLyricAnimations() {
+            document.getAnimations().forEach(function(animation) {
+              if (animation instanceof CSSTransition) animation.play();
+            });
+            var groups = player.currentLyricGroups || [];
+            for (var i = 0; i < groups.length; i++) {
+              resumeLineAnimations(groups[i].mainLine);
+              resumeLineAnimations(groups[i].bgLine);
+            }
+          }
+
+          function currentPlayingTime() {
+            return startTime + (performance.now() - realStart);
+          }
+
+          window.__amllPreviewControl = {
+            getState: function() {
+              var t = autoPlayPaused || previewSeeking ? previewPausedAt : currentPlayingTime();
+              return {
+                time: Math.min(Math.max(t, 0), previewEndMs),
+                startTime: startTime,
+                endTime: previewEndMs,
+                paused: !previewShouldPlay,
+              };
+            },
+            play: function() {
+              previewShouldPlay = true;
+              if (previewSeeking || !autoPlayPaused) return;
+              resumeAllLyricAnimations();
+              realStart = performance.now() - (previewPausedAt - startTime);
+              autoPlayPaused = false;
+            },
+            pause: function() {
+              previewShouldPlay = false;
+              if (autoPlayPaused) return;
+              previewPausedAt = Math.min(Math.max(currentPlayingTime(), 0), previewEndMs);
+              autoPlayPaused = true;
+              // 用渲染同款帧同步逻辑定住当前帧（与最终视频帧完全一致）
+              frameClock.sync(previewPausedAt, 16, true);
               resizeMask();
-              window.addEventListener("resize", resizeMask);
-              initialResizeDone = true;
+            },
+            seek: async function(ms) {
+              if (!Number.isFinite(ms)) return;
+              ms = Math.min(Math.max(ms, 0), previewEndMs);
+              var generation = ++previewSeekGeneration;
+              previewSeeking = true;
+              autoPlayPaused = true;
+              previewPausedAt = ms;
+              // 主动跳转应立即呈现目标歌词；自然播放仍按逐帧弹簧与CSS过渡推进。
+              await window.__amllWarmup(ms, 16);
+              if (generation !== previewSeekGeneration) return;
+              frameClock.sync(ms, 16);
+              frameClock.settleTransitions(ms);
+              resizeMask();
+              previewSeeking = false;
+              if (previewShouldPlay) {
+                resumeAllLyricAnimations();
+                realStart = performance.now() - (ms - startTime);
+                autoPlayPaused = false;
+              }
+            },
+          };
+
+          // 预览默认自动播放，从完成字体和布局初始化后计时。
+          realStart = performance.now();
+          autoPlayPaused = false;
+          console.log("[amll] preview control ready");
+        }
+
+        if (isPreview) {
+          var lastTick = performance.now();
+          function tick(now) {
+            var delta = Math.min(100, Math.max(0, now - lastTick));
+            lastTick = now;
+            if (!autoPlayPaused) {
+              var t = startTime + (now - realStart);
+              if (t > endTime + tailHoldMs) {
+                realStart = now;
+                t = startTime;
+              }
+              player.setCurrentTime(t);
+              player.update(delta);
             }
-            if (!readySignaled && initialResizeDone) {
-              window.__amllStartTime = startTime;
-              window.__amllRenderFrame = function(timeMs, msPerFrame) {
-                // skipAnimation=true：让弹簧从当前状态自然演进到目标时间，
-                // 而不是触发 AMLL 的"用户跳转"过渡动画（会导致逐字动画加速 + 弹簧回弹消失）
-                frameClock.sync(timeMs, msPerFrame || 16);
-                resizeMask();
-              };
-              window.__amllWarmup = async function(timeMs, msPerFrame) {
-                var delta = msPerFrame || 16;
-                player.setCurrentTime(timeMs, true);
-                frameClock.reset(timeMs);
-                await player.calcLayout(false, true);
-                markBlankInterludeWrappers(player);
-                // 推进足够的弹簧时间（约 2s）确保所有弹簧收敛
-                var steps = Math.ceil(2000 / delta);
-                for (var i = 0; i < steps; i++) player.update(delta);
-                resizeMask();
-                return new Promise(function(r) { requestAnimationFrame(r); });
-              };
-              window.__amllReady = true;
-              readySignaled = true;
-            }
+            requestAnimationFrame(tick);
           }
           requestAnimationFrame(tick);
         }
-        requestAnimationFrame(tick);
 
         console.log("[amll] render mode initialized");
       } catch (err) {

@@ -6,22 +6,23 @@
  *   - 等待 AMLL 就绪
  *   - warmup 到指定时刻（令弹簧/布局瞬间跳到稳定基线）
  *   - 逐帧推进并条件截图
- *   - 单段视频编码
+ *   - 全片视频编码
  *
  * 不包含：
  *   - segment 规划（由 orchestrator 计算）
  *   - 多 worker 调度（由 orchestrator 管理）
- *   - 最终拼接（由 orchestrator 调用 ffmpeg concat）
+ *   - 帧汇集（由 orchestrator 完成）
  */
 
 "use strict";
 
-const puppeteer = require("puppeteer");
 const fs = require("fs");
 const path = require("path");
 const http = require("http");
 const https = require("https");
-const { execSync, spawn } = require("child_process");
+const { spawnSync, spawn } = require("child_process");
+const { DOMParser } = require("@xmldom/xmldom");
+const { TTMLParser, toAmllLyrics } = require("@applemusic-like-lyrics/ttml");
 const encoderDefinitions = require("./render-encoders.json");
 
 const END_PADDING_MS = 3000;
@@ -30,89 +31,218 @@ const END_PADDING_MS = 3000;
 // 工具函数
 // ─────────────────────────────────────────
 
-function ts() {
-  return new Date().toISOString().slice(11, 19);
-}
-
 function checkFfmpeg() {
-  try {
-    execSync("ffmpeg -version", { stdio: "pipe" });
-    return true;
-  } catch {
-    return false;
-  }
+  return spawnSync("ffmpeg", ["-version"], { stdio: "ignore", windowsHide: true }).status === 0;
 }
 
 function getRenderEncoderById(id) {
   return encoderDefinitions.find((encoder) => encoder.id === id) ?? encoderDefinitions[0];
 }
 
-function quoteArg(value) {
-  return `"${String(value).replace(/"/g, '\\"')}"`;
-}
+/**
+ * 图片序列编码（带结构化进度）。
+ * 先写同目录的临时视频，编码成功后才替换目标，失败不损坏已有输出。
+ */
+async function encodeImageSequence({ fps, inputPattern, output, encoder, totalFrames, logEvent, reportProgress, signal, tempRoot }) {
+  signal?.throwIfAborted();
+  const extension = path.extname(output);
+  const stagingDir = fs.mkdtempSync(path.join(tempRoot || path.dirname(path.resolve(output)), ".amll-encode-"));
+  let publishPath;
+  const stagedOutput = path.join(stagingDir, `output${extension || `.${encoder.extension}`}`);
+  try {
+    await new Promise((resolve, reject) => {
+      const args = [
+        "-framerate", String(fps),
+        "-i", inputPattern,
+        "-frames:v", String(totalFrames),
+        "-c:v", encoder.ffmpegVideoCodec,
+        ...encoder.ffmpegArgs,
+        "-progress", "pipe:1",
+        "-nostats",
+        "-y", stagedOutput,
+      ];
 
-function buildImageSequenceEncodeCommand({ fps, inputPattern, output, encoder }) {
-  const ffmpegArgs = [
-    "ffmpeg",
-    "-framerate", String(fps),
-    "-i", quoteArg(inputPattern),
-    "-c:v", encoder.ffmpegVideoCodec,
-    ...encoder.ffmpegArgs,
-    "-y", quoteArg(output),
-  ];
-  return ffmpegArgs.join(" ");
+      const proc = spawn("ffmpeg", args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+      const abort = () => proc.kill();
+      signal?.addEventListener("abort", abort, { once: true });
+      const startWall = Date.now();
+      let lastFrame = 0;
+      let lastFps = 0;
+      let lastSpeed = "";
+      let stdoutBuf = "";
+      let stderrTail = [];
+
+      proc.stdout.on("data", (data) => {
+        stdoutBuf += data.toString();
+        const lines = stdoutBuf.split("\n");
+        stdoutBuf = lines.pop();
+        for (const line of lines) {
+          const m = line.trim().match(/^(\w+)=(.*)$/);
+          if (!m) continue;
+          const [, key, value] = m;
+          if (key === "frame") {
+            lastFrame = parseInt(value, 10) || lastFrame;
+          } else if (key === "fps") {
+            lastFps = parseFloat(value) || lastFps;
+          } else if (key === "speed") {
+            lastSpeed = value.trim();
+          } else if (key === "progress") {
+            // ffmpeg 每个进度周期以 progress=continue|end 结尾
+            const percent = totalFrames > 0
+              ? Math.min(100, parseFloat(((lastFrame / totalFrames) * 100).toFixed(1)))
+              : 0;
+            const elapsed = Math.round((Date.now() - startWall) / 1000);
+            const eta = lastFrame > 0 && totalFrames > lastFrame
+              ? Math.round((elapsed / lastFrame) * (totalFrames - lastFrame))
+              : 0;
+            if (logEvent) {
+              logEvent(`[encode] ${lastFrame}/${totalFrames} (${percent}%) | fps ${lastFps.toFixed(0)} | speed ${lastSpeed || "?"} | elapsed ${elapsed}s | ETA ${eta}s`);
+            }
+            if (reportProgress) {
+              reportProgress({
+                type: "encoding-progress",
+                currentFrames: lastFrame,
+                totalFrames,
+                percent,
+                fps: lastFps,
+                speed: lastSpeed,
+                elapsed,
+                eta,
+              });
+            }
+          }
+        }
+      });
+
+      proc.stderr.on("data", (data) => {
+        // -nostats 已抑制周期性统计行；这里只保留报错定位用的尾部输出
+        const lines = data.toString().split("\n").filter((l) => l.trim());
+        stderrTail.push(...lines);
+        if (stderrTail.length > 30) stderrTail = stderrTail.slice(-30);
+      });
+
+      proc.on("error", (err) => reject(err));
+      proc.on("close", (code) => {
+        signal?.removeEventListener("abort", abort);
+        if (signal?.aborted) {
+          reject(signal.reason);
+        } else if (code === 0) {
+          resolve();
+        } else {
+          for (const line of stderrTail) {
+            if (logEvent) logEvent(`[ffmpeg] ${line}`);
+          }
+          reject(new Error(`ffmpeg 以退出码 ${code} 终止`));
+        }
+      });
+    });
+    signal?.throwIfAborted();
+    try { fs.renameSync(stagedOutput, path.resolve(output)); }
+    catch (err) {
+      if (err.code !== "EXDEV") throw err;
+      // CLI 可指定另一个磁盘上的临时根；先复制到输出旁再替换，保留旧成品。
+      publishPath = path.join(path.dirname(path.resolve(output)), `.amll-publish-${path.basename(stagingDir)}${extension}`);
+      fs.copyFileSync(stagedOutput, publishPath, fs.constants.COPYFILE_EXCL);
+      signal?.throwIfAborted();
+      fs.renameSync(publishPath, path.resolve(output));
+    }
+  } finally {
+    if (publishPath) fs.rmSync(publishPath, { force: true });
+    fs.rmSync(stagingDir, { recursive: true, force: true });
+  }
 }
 
 function isServerReachable(urlString) {
   return new Promise((resolve) => {
-    const url = new URL(urlString);
+    let url;
+    try { url = new URL("/api/health", urlString); } catch { resolve(false); return; }
     const client = url.protocol === "https:" ? https : http;
-    const req = client.request(
-      {
-        hostname: url.hostname,
-        port: url.port,
-        path: "/",
-        method: "GET",
-        timeout: 3000,
-      },
-      (res) => {
-        res.resume();
-        resolve(true);
-      }
-    );
-    req.on("error", () => resolve(false));
-    req.on("timeout", () => {
-      req.destroy();
-      resolve(false);
+    const req = client.get(url, { timeout: 3000 }, (res) => {
+      let body = "";
+      res.on("data", (chunk) => {
+        body += chunk;
+        if (body.length > 4096) req.destroy();
+      });
+      res.on("error", () => resolve(false));
+      res.on("end", () => {
+        try { resolve(res.statusCode === 200 && JSON.parse(body).service === "amll-lyric-render"); }
+        catch { resolve(false); }
+      });
     });
-    req.end();
+    req.on("error", () => resolve(false));
+    req.on("timeout", () => { req.destroy(); resolve(false); });
   });
 }
 
-function parseTtmlClockMs(value) {
-  const parts = String(value || "").trim().match(/^(\d+):(\d{2})(?::(\d{2}))?\.(\d+)$/);
-  if (!parts) return null;
-  const hasHours = parts[3] !== undefined;
-  const hours = hasHours ? parseInt(parts[1], 10) : 0;
-  const minutes = hasHours ? parseInt(parts[2], 10) : parseInt(parts[1], 10);
-  const seconds = hasHours ? parseInt(parts[3], 10) : parseInt(parts[2], 10);
-  const milliseconds = parseInt(parts[4].padEnd(3, "0").slice(0, 3), 10);
-  return hours * 3600000 + minutes * 60000 + seconds * 1000 + milliseconds;
+async function stopRenderServer(proc) {
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
+  await new Promise((resolve) => {
+    let timeout;
+    const done = () => { clearTimeout(timeout); resolve(); };
+    proc.once("close", done);
+    proc.once("error", done);
+    proc.kill();
+    timeout = setTimeout(() => { proc.kill("SIGKILL"); }, 2000);
+  });
 }
 
-function parseTtmlTimestampMs(raw, tagName, attrName) {
-  const pattern = new RegExp(`<${tagName}\\b[^>]*${attrName}="([^"]+)"`, "i");
-  const match = raw.match(pattern);
-  return match ? parseTtmlClockMs(match[1]) : null;
-}
-
-function parseLastTtmlTimestampMs(raw, attrName) {
-  const matches = [...raw.matchAll(new RegExp(`${attrName}="([^"]+)"`, "g"))];
-  for (let i = matches.length - 1; i >= 0; i--) {
-    const parsed = parseTtmlClockMs(matches[i][1]);
-    if (parsed !== null) return parsed;
+async function ensureRenderServer(config) {
+  config.signal?.throwIfAborted();
+  if (await isServerReachable(config.serverUrl)) return null;
+  config.signal?.throwIfAborted();
+  const proc = spawn(process.execPath, [path.join(__dirname, "index.js"),
+    `--port=${config.serverPort}`, `--ttml=${config.ttmlPath}`], {
+    cwd: __dirname, stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
+  });
+  let timeout;
+  let abort;
+  try {
+    await new Promise((resolve, reject) => {
+      let output = "";
+      const onData = (data) => {
+        output = (output + data).slice(-8192);
+        if (output.includes("本地服务器已启动")) resolve();
+      };
+      proc.stdout.on("data", onData);
+      proc.stderr.on("data", onData);
+      proc.once("error", reject);
+      proc.once("close", (code) => reject(new Error(`服务器退出 ${code}: ${output.trim()}`)));
+      abort = () => reject(config.signal.reason);
+      config.signal?.addEventListener("abort", abort, { once: true });
+      timeout = setTimeout(() => reject(new Error("服务器启动超时")), 10000);
+    });
+    config.signal?.throwIfAborted();
+    if (!await isServerReachable(config.serverUrl)) throw new Error(`服务器健康检查失败: ${config.serverUrl}`);
+    return proc;
+  } catch (err) {
+    await stopRenderServer(proc);
+    throw err;
+  } finally {
+    clearTimeout(timeout);
+    config.signal?.removeEventListener("abort", abort);
   }
-  return null;
+}
+
+// 与页面使用同一个 TTML 解析器，避免用最后一个 span 的 end 截短重叠歌词。
+function getTtmlTiming(raw) {
+  const domParser = new DOMParser({
+    onError(level, message) {
+      if (level !== "warning") throw new Error(`TTML XML 解析失败: ${message}`);
+    },
+  });
+  const parsed = toAmllLyrics(TTMLParser.parse(raw, { domParser }));
+  if (!parsed.lines.length) throw new Error("TTML 解析结果没有歌词行");
+  let lyricStartTime = Infinity;
+  let lastEndMs = -Infinity;
+  for (const line of parsed.lines) {
+    if (!Number.isFinite(line.startTime) || !Number.isFinite(line.endTime) || line.endTime < line.startTime) {
+      throw new Error("TTML 歌词时间无效");
+    }
+    lyricStartTime = Math.min(lyricStartTime, line.startTime);
+    lastEndMs = Math.max(lastEndMs, line.endTime);
+  }
+  if (lyricStartTime < 0 || lastEndMs <= 0) throw new Error("TTML 歌词时间无效");
+  return { lyricStartTime, lastEndMs };
 }
 
 // ─────────────────────────────────────────
@@ -138,6 +268,8 @@ function buildPageUrl(config) {
   if (config.transFontSize)     params.set("transFontSize", config.transFontSize);
   if (config.origFontWeight)    params.set("origFontWeight", config.origFontWeight);
   if (config.transFontWeight)   params.set("transFontWeight", config.transFontWeight);
+  if (config.origLineHeight)    params.set("origLineHeight", config.origLineHeight);
+  if (config.transLineHeight)   params.set("transLineHeight", config.transLineHeight);
   if (config.stroke && config.stroke.enabled) {
     params.set("strokeEnabled", "1");
     params.set("strokeColor", config.stroke.color);
@@ -149,6 +281,18 @@ function buildPageUrl(config) {
     params.set("shadowOffsetY", String(config.shadow.offsetY));
     params.set("shadowBlur", String(config.shadow.blur));
     params.set("shadowOpacity", String(config.shadow.opacity));
+  }
+  if (Number.isFinite(config.unsungOpacity)) {
+    params.set("unsungOpacity", String(config.unsungOpacity));
+  }
+  if (Number.isFinite(config.transOpacity)) {
+    params.set("transOpacity", String(config.transOpacity));
+  }
+  if (Number.isFinite(config.offsetX) && config.offsetX !== 0) {
+    params.set("offsetX", String(config.offsetX));
+  }
+  if (Number.isFinite(config.offsetY) && config.offsetY !== 0) {
+    params.set("offsetY", String(config.offsetY));
   }
   return `${config.serverUrl}/?${params.toString()}`;
 }
@@ -168,88 +312,73 @@ function buildPageUrl(config) {
  *     outputEndFrameExclusive,    - 本段正式输出的结束帧（不含）
  *     outputStartMs,              - 本段正式输出的起始时间（ms）
  *     renderStartMs,              - 本段内部推进的起始时间（ms，可能早于 outputStartMs）
- *     lyricStartTime,             - 歌词第一行开始时间（ms）
  *     globalStartMs,              - 全片逻辑起点（与 TTML 绝对时间轴一致）
  *     msPerFrame,                 - 每帧毫秒数
- *     prerollMs,                  - 预卷毫秒数
- *     totalGlobalFrames,          - 全片总帧数（用于进度百分比）
  *     tempDir,                    - 本段帧输出目录
- *     videoPath,                  - 本段编码后 .mov 路径
  *     logEvent,                   - (msg: string) => void   输出结构化日志
  *     reportProgress,            - (p: object) => void     推送 render:progress
- *     abortFlag                   - { value: boolean }      orchestrator 设置它来中止
+ *     signal                      - AbortSignal（放在 config 中）
  *   }
  */
 async function renderSegment(config, segment) {
   const {
-    width, height, fps, serverUrl, logEvent, reportProgress, abortFlag,
+    width, height, logEvent, reportProgress, abortFlag, signal,
   } = config;
   const {
     segmentIndex, outputStartFrame, outputEndFrameExclusive,
-    outputStartMs, renderStartMs, warmupStartMs, lyricStartTime, globalStartMs,
-    msPerFrame, prerollMs, totalGlobalFrames, tempDir, videoPath,
+    outputStartMs, renderStartMs, warmupStartMs, globalStartMs,
+    msPerFrame, tempDir,
   } = segment;
 
   const frameCount = outputEndFrameExclusive - outputStartFrame;
   const pageUrl = buildPageUrl(config);
 
-  logEvent(`[render-event] ${JSON.stringify({
+  reportProgress({
     type: "worker-started",
-    workerId: process.env.__WORKER_ID__,
+    workerId: String(segmentIndex),
     segmentIndex,
     warmupStartMs,
     renderStartMs,
     outputStartMs,
     outputStartFrame,
     frameCount,
-  })}`);
+  });
 
   let browser = null;
   let serverProc = null;
-  let ownsServer = false;
+  const checkAbort = () => {
+    signal?.throwIfAborted();
+    if (abortFlag?.value) throw new Error("渲染已取消");
+  };
+  const abort = () => {
+    if (browser) browser.close().catch(() => {});
+    serverProc?.kill();
+  };
+  signal?.addEventListener("abort", abort, { once: true });
 
   try {
-    // ── 服务 ──
-    if (await isServerReachable(serverUrl)) {
-      logEvent(`[render] 段${segmentIndex} 复用现有服务器 ${serverUrl}`);
-    } else {
-      logEvent(`[render] 段${segmentIndex} 启动本地服务器 ${serverUrl}...`);
-      serverProc = spawn(process.execPath, [path.join(__dirname, "index.js"), `--port=${config.serverPort}`, `--ttml=${config.ttmlPath}`], {
-        cwd: __dirname,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      await new Promise((resolve, reject) => {
-        let ready = false;
-        const onData = (data) => {
-          if (!ready && data.toString().includes("本地服务器已启动")) {
-            ready = true;
-            resolve();
-          }
-        };
-        serverProc.stdout.on("data", onData);
-        serverProc.stderr.on("data", onData);
-        serverProc.on("error", reject);
-        serverProc.on("exit", (code) => {
-          if (!ready) reject(new Error(`服务器退出 ${code}`));
-        });
-        setTimeout(() => reject(new Error("服务器启动超时")), 10000);
-      });
-      ownsServer = true;
-    }
+    checkAbort();
+    serverProc = await ensureRenderServer(config);
+    checkAbort();
 
     // ── 浏览器 ──
     logEvent(`[render] 段${segmentIndex} 启动浏览器...`);
+    const { default: puppeteer } = await import("puppeteer");
     browser = await puppeteer.launch({
       headless: true,
       args: ["--no-sandbox", "--disable-setuid-sandbox", "--default-background-color=0"],
     });
 
+    checkAbort();
     const page = await browser.newPage();
     await page.setViewport({ width, height });
-    page.on("pageerror", (err) => logEvent(`[PAGE] ${err.message}`));
+    let pageError = null;
+    page.on("pageerror", (err) => { pageError = err; logEvent(`[PAGE] ${err.message}`); });
 
     await page.goto(pageUrl, { waitUntil: "networkidle0", timeout: 60000 });
-    await page.waitForFunction(() => window.__amllReady === true, { timeout: 30000 });
+    await page.waitForFunction(() => window.__amllReady === true || Boolean(window.__amllError), { timeout: 30000 });
+    const initializationError = await page.evaluate(() => window.__amllError || null);
+    if (initializationError || pageError) throw new Error(initializationError || pageError.message);
 
     const lyricStart = await page.evaluate(() => window.__amllStartTime);
     logEvent(`[render] 段${segmentIndex} AMLL 就绪，歌词起始 ${lyricStart}ms`);
@@ -273,10 +402,8 @@ async function renderSegment(config, segment) {
     let totalRenderMs = 0, totalShotMs = 0, framesRendered = 0;
 
     for (let localFrame = 0; localFrame < totalLocalFrames; localFrame++) {
-      if (abortFlag && abortFlag.value) {
-        logEvent(`[render] 段${segmentIndex} 收到中止信号`);
-        break;
-      }
+      checkAbort();
+      if (pageError) throw pageError;
 
       // 计算全局帧 index
       const globalFrame = renderStartFrame + localFrame;
@@ -285,6 +412,7 @@ async function renderSegment(config, segment) {
       // ── 推进渲染 ──
       const t0 = Date.now();
       await page.evaluate((t, d) => {
+        if (window.__amllError) throw new Error(window.__amllError);
         window.__amllRenderFrame(t, d);
         return new Promise((r) => requestAnimationFrame(r));
       }, targetTime, msPerFrame);
@@ -313,7 +441,7 @@ async function renderSegment(config, segment) {
           );
           reportProgress({
             type: "worker-progress",
-            workerId: process.env.__WORKER_ID__,
+            workerId: String(segmentIndex),
             segmentIndex,
             localFrames: framesRendered,
             localTotal: frameCount,
@@ -331,23 +459,24 @@ async function renderSegment(config, segment) {
       }
     }
 
+    checkAbort();
+    if (pageError) throw pageError;
+    if (framesRendered !== frameCount) throw new Error(`段 ${segmentIndex} 帧数不完整: ${framesRendered}/${frameCount}`);
     // worker 只负责截图 PNG，不做 ProRes 编码
     // 编码由 orchestrator 在所有 worker 完成后串行执行，避免多进程并发编码卡死
-    logEvent(`[render-event] ${JSON.stringify({
+    reportProgress({
       type: "worker-complete",
-      workerId: process.env.__WORKER_ID__,
+      workerId: String(segmentIndex),
       segmentIndex,
       tempDir,
-      videoPath,
       frameCount: framesRendered,
-    })}`);
+    });
   } finally {
+    signal?.removeEventListener("abort", abort);
     if (browser) {
       try { await browser.close(); } catch (_) {}
     }
-    if (ownsServer && serverProc && !serverProc.killed) {
-      try { serverProc.kill(); } catch (_) {}
-    }
+    await stopRenderServer(serverProc);
   }
 }
 
@@ -356,211 +485,49 @@ async function renderSegment(config, segment) {
 // ─────────────────────────────────────────
 
 /**
- * 全片渲染（单线程 backward-compatible 入口）。
- * 等价于 orchestrator 只分配一段、concurrency=1 的情况。
+ * 全片渲染（单线程入口）。
+ * 与 worker 走完全相同的帧推进路径（renderSegment），保证单线程/并行输出一致。
  */
 async function renderFullMovie(config) {
-  const {
-    width, height, fps, output, ttmlPath, visibleLines,
-    alignPosition, origFontFamily, transFontFamily,
-    origFontSize, transFontSize, origFontWeight, transFontWeight,
-    stroke, shadow, serverPort, serverUrl, logEvent, reportProgress,
-  } = config;
-
-  const MS_PER_FRAME = 1000 / fps;
-  const PREROLL_MS = 0;
-
-  const raw = fs.readFileSync(path.resolve(__dirname, ttmlPath), "utf-8");
-  const matches = [...raw.matchAll(/end="(\d+):(\d+)\.(\d+)"/g)];
-  if (!matches.length) throw new Error("TTML 解析失败：未找到结束时间");
-  const last = matches[matches.length - 1];
-  const mm = parseInt(last[1], 10), ss = parseInt(last[2], 10);
-  const mmm = parseInt(last[3].padEnd(3, "0"), 10);
-  const durationMs = mm * 60000 + ss * 1000 + mmm;
-  const preRollFrames = Math.round(PREROLL_MS / MS_PER_FRAME);
-  const totalFrames = Math.ceil(durationMs / MS_PER_FRAME) + preRollFrames;
-  const lyricStartTime = 0; // AMLL 内部会覆盖
-  const globalStartMs = 0;
-
-  const tempDir = path.join(__dirname, "frames_cache");
-  if (fs.existsSync(tempDir)) fs.rmSync(tempDir, { recursive: true });
-  fs.mkdirSync(tempDir, { recursive: true });
-  let serverProc = null;
-  let ownsServer = false;
-
-  // 启动浏览器
-  if (!await isServerReachable(serverUrl)) {
-    logEvent(`[render] 启动本地服务器...`);
-    serverProc = spawn(process.execPath, [path.join(__dirname, "index.js"), `--port=${serverPort}`, `--ttml=${ttmlPath}`], {
-      cwd: __dirname, stdio: ["ignore", "pipe", "pipe"],
-    });
-    ownsServer = true;
-    await new Promise((resolve, reject) => {
-      let ready = false;
-      const onData = (data) => {
-        if (!ready && data.toString().includes("本地服务器已启动")) { ready = true; resolve(); }
-      };
-      serverProc.stdout.on("data", onData);
-      serverProc.stderr.on("data", onData);
-      serverProc.on("error", reject);
-      serverProc.on("exit", (code) => { if (!ready) reject(new Error("服务器退出 " + code)); });
-      setTimeout(() => reject(new Error("服务器启动超时")), 10000);
-    });
-  }
-
-  const browser = await puppeteer.launch({
-    headless: true,
-    args: ["--no-sandbox", "--disable-setuid-sandbox", "--default-background-color=0"],
-  });
-
-  const page = await browser.newPage();
-  await page.setViewport({ width, height });
-  page.on("pageerror", (err) => logEvent(`[PAGE] ${err.message}`));
-
-  const pageUrl = buildPageUrl(config);
-  logEvent(`[render] 打开页面 ${pageUrl}...`);
-  await page.goto(pageUrl, { waitUntil: "networkidle0", timeout: 60000 });
-  await page.waitForFunction(() => window.__amllReady === true, { timeout: 30000 });
-
-  const lyricStart = await page.evaluate(() => window.__amllStartTime);
-  logEvent(`[render] AMLL 就绪。歌词起始 ${lyricStart}ms`);
-
-  await page.evaluate(() => window.__amllPauseAutoPlay());
-  // warmup 到歌词开始前足够早的时间，确保弹簧稳定在"无焦点行"状态，
-  // 使第一行能以完整的入场动画从屏幕外滑入焦点行
-  await page.evaluate(async (t, d) => { await window.__amllWarmup(t, d); }, lyricStart - 10000, MS_PER_FRAME);
-
-  const startWall = Date.now();
-  let totalRenderMs = 0, totalShotMs = 0;
-
-  for (let i = 0; i < totalFrames; i++) {
-    const done = i + 1;
-    const framePath = `${tempDir}/frame_${String(i).padStart(6, "0")}.png`;
-    const targetTime = globalStartMs + i * MS_PER_FRAME;
-
-    const t0 = Date.now();
-    await page.evaluate((t, d) => {
-      window.__amllRenderFrame(t, d);
-      return new Promise((r) => requestAnimationFrame(r));
-    }, targetTime, MS_PER_FRAME);
-    totalRenderMs += Date.now() - t0;
-
-    const t1 = Date.now();
-    await page.screenshot({ path: framePath, omitBackground: true, type: "png" });
-    totalShotMs += Date.now() - t1;
-
-    if (done % 50 === 0 || done === totalFrames) {
-      const elapsed = (Date.now() - startWall) / 1000;
-      const pct = ((done / totalFrames) * 100).toFixed(1);
-      const avgR = (totalRenderMs / done).toFixed(0);
-      const avgS = (totalShotMs / done).toFixed(0);
-      const eta = done > 0 ? (elapsed / done) * (totalFrames - done) : 0;
-      logEvent(
-        `[render] ${done}/${totalFrames} (${pct}%) | render ${avgR}ms | shot ${avgS}ms | ` +
-        `elapsed ${elapsed.toFixed(0)}s | ETA ${eta.toFixed(0)}s`
-      );
-      reportProgress({
-        type: "overall-progress",
-        currentFrames: done,
-        totalFrames,
-        percent: parseFloat(pct),
-        elapsed: parseInt(elapsed, 10),
-        eta: parseInt(eta, 10),
-      });
-    }
-  }
-
-  await browser.close();
-
-  if (!checkFfmpeg()) {
-    logEvent(`[render] 未检测到 ffmpeg！PNG 帧保留在 ${tempDir}`);
-    process.exit(1);
-  }
-
-  logEvent(`[render] ffmpeg 合并 (ProRes 4444 + Alpha)...`);
-  execSync(
-    `ffmpeg -framerate ${fps} -i "${tempDir}/frame_%06d.png" ` +
-    `-c:v prores_ks -profile:v 4444 -pix_fmt yuva444p10le -y "${output}"`,
-    { stdio: "inherit" }
-  );
-
-  try { fs.rmSync(tempDir, { recursive: true }); } catch (_) {}
-  logEvent(`[render] 完成！→ ${output}`);
-}
-
-// Keep single-thread rendering on the exact same frame stepping path as workers.
-// This makes frame-by-frame comparisons meaningful and removes single/parallel drift.
-async function renderFullMovie(config) {
   const { fps, output, ttmlPath, logEvent, reportProgress } = config;
+  if (!checkFfmpeg()) throw new Error("未找到 ffmpeg，请先安装并加入 PATH");
   const msPerFrame = 1000 / fps;
-  const prerollMs = 0;
   const encoder = getRenderEncoderById(config.encoder);
-
-  const raw = fs.readFileSync(path.resolve(__dirname, ttmlPath), "utf-8");
-  const lastEndMs = parseLastTtmlTimestampMs(raw, "end");
-  if (lastEndMs === null) throw new Error("TTML parse failed: missing end timestamp");
-
-  const lyricStartTime = parseTtmlTimestampMs(raw, "p", "begin") ?? 0;
-  const globalStartMs = 0;
-  const totalFrames = Math.ceil(((lastEndMs + END_PADDING_MS) - globalStartMs) / msPerFrame);
-  const tempDir = path.join(__dirname, "frames_cache");
-
-  if (fs.existsSync(tempDir)) fs.rmSync(tempDir, { recursive: true, force: true });
-  fs.mkdirSync(tempDir, { recursive: true });
-
-  await renderSegment(
-    {
+  const { lyricStartTime, lastEndMs } = getTtmlTiming(fs.readFileSync(path.resolve(__dirname, ttmlPath), "utf-8"));
+  const totalFrames = Math.ceil((lastEndMs + END_PADDING_MS) / msPerFrame);
+  if (config.tempRoot) fs.mkdirSync(config.tempRoot, { recursive: true });
+  const tempRoot = fs.mkdtempSync(path.join(config.tempRoot || path.dirname(path.resolve(output)), "amll-render-job-"));
+  const tempDir = path.join(tempRoot, "frames");
+  try {
+    fs.mkdirSync(tempDir, { recursive: true });
+    await renderSegment({
       ...config,
       reportProgress: (payload) => {
-        if (payload && payload.type === "worker-progress") {
+        if (payload?.type === "worker-progress") {
           reportProgress({
-            type: "overall-progress",
-            currentFrames: payload.localFrames,
-            totalFrames: payload.localTotal,
-            percent: payload.percent,
-            elapsed: payload.elapsed,
-            eta: payload.eta,
+            type: "overall-progress", currentFrames: payload.localFrames, totalFrames: payload.localTotal,
+            percent: payload.percent, elapsed: payload.elapsed, eta: payload.eta,
           });
-          return;
-        }
-        reportProgress(payload);
+        } else reportProgress(payload);
       },
-    },
-    {
-      segmentIndex: 0,
-      outputStartFrame: 0,
-      outputEndFrameExclusive: totalFrames,
-      outputStartMs: globalStartMs,
-      renderStartMs: globalStartMs,
+    }, {
+      segmentIndex: 0, outputStartFrame: 0, outputEndFrameExclusive: totalFrames,
+      outputStartMs: 0, renderStartMs: 0,
       warmupStartMs: Math.min(lyricStartTime - 10000, -10000),
-      lyricStartTime,
-      globalStartMs,
-      msPerFrame,
-      prerollMs,
-      totalGlobalFrames: totalFrames,
-      tempDir,
-      videoPath: output,
-    }
-  );
+      globalStartMs: 0, msPerFrame, tempDir,
+    });
 
-  if (!checkFfmpeg()) {
-    logEvent(`[render] ffmpeg not found; PNG frames kept at ${tempDir}`);
-    process.exit(1);
+    logEvent(`[render] ffmpeg encode (${encoder.label} + Alpha)...`);
+    reportProgress({ type: "phase", phase: "encoding" });
+    await encodeImageSequence({
+      fps, inputPattern: path.join(tempDir, "frame_%06d.png"), output, encoder, totalFrames,
+      logEvent, reportProgress, signal: config.signal, tempRoot,
+    });
+    reportProgress({ type: "phase", phase: "done" });
+    logEvent(`[render] Completed: ${output}`);
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
   }
-
-  logEvent(`[render] ffmpeg encode (${encoder.label} + Alpha)...`);
-  execSync(
-    buildImageSequenceEncodeCommand({
-      fps,
-      inputPattern: `${tempDir}/frame_%06d.png`,
-      output,
-      encoder,
-    }),
-    { stdio: "inherit" }
-  );
-
-  try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch (_) {}
-  logEvent(`[render] Completed: ${output}`);
 }
 
 module.exports = {
@@ -568,8 +535,11 @@ module.exports = {
   renderFullMovie,
   buildPageUrl,
   isServerReachable,
+  ensureRenderServer,
+  stopRenderServer,
+  getTtmlTiming,
   checkFfmpeg,
   getRenderEncoderById,
-  buildImageSequenceEncodeCommand,
+  encodeImageSequence,
   END_PADDING_MS,
 };

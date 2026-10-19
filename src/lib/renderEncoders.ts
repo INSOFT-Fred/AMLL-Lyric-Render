@@ -1,7 +1,8 @@
 import encoderDefinitions from '../../render-encoders.json';
+import type { RenderEncoderId } from './types';
 
 export interface RenderEncoderOption {
-  id: string;
+  id: RenderEncoderId;
   label: string;
   description: string;
   containerLabel: string;
@@ -13,12 +14,11 @@ export interface RenderEncoderOption {
 
 export const RENDER_ENCODERS = encoderDefinitions as RenderEncoderOption[];
 
-export type RenderEncoderId = (typeof RENDER_ENCODERS)[number]['id'];
-
-export const DEFAULT_RENDER_ENCODER_ID: RenderEncoderId = 'prores_4444';
+export const DEFAULT_RENDER_ENCODER_ID: RenderEncoderId = 'qtrle_alpha';
 
 export function getRenderEncoderById(id?: string | null): RenderEncoderOption {
-  return RENDER_ENCODERS.find((encoder) => encoder.id === id) ?? RENDER_ENCODERS[0];
+  return RENDER_ENCODERS.find((encoder) => encoder.id === id)
+    ?? RENDER_ENCODERS.find((encoder) => encoder.id === DEFAULT_RENDER_ENCODER_ID)!;
 }
 
 export function replaceOutputExtension(outputPath: string, extension: string) {

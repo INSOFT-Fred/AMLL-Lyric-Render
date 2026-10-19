@@ -14,12 +14,16 @@ files:
   - render-core.js
   - render-encoders.json
   - index.html
-  - assets/**/*
+  - assets/test.ttml
+  - assets/orig-font.otf
+  - assets/trans-font.ttf
   - shims/**/*
   - node_modules/**/*
   - package.json
 
-extraResources: []
+extraResources:
+  - from: build/chrome
+    to: chrome
 
 win:
   target:
@@ -35,6 +39,5 @@ nsis:
   createStartMenuShortcut: true
   shortcutName: AMLL Lyric Render
 
-asar: true
-asarUnpack:
-  - node_modules/puppeteer/**
+# Renderer/server child processes need real script and working-directory paths.
+asar: false

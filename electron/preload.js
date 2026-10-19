@@ -4,6 +4,8 @@ const VALID_INVOKE_CHANNELS = [
   'server:start',
   'server:stop',
   'server:status',
+  'system:info',
+  'shell:showItemInFolder',
   'dialog:open',
   'dialog:save',
   'render:start',
@@ -31,7 +33,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   },
 
   on: (channel, callback) => {
-    if (VALID_ON_CHANNELS.includes(channel)) {
+    if (VALID_ON_CHANNELS.includes(channel) && typeof callback === 'function') {
       const subscription = (_event, ...args) => callback(...args);
       ipcRenderer.on(channel, subscription);
       return () => {

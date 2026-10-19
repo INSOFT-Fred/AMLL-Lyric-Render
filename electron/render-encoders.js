@@ -1,9 +1,10 @@
 const encoderDefinitions = require('../render-encoders.json');
 
-const DEFAULT_RENDER_ENCODER_ID = 'prores_4444';
+const DEFAULT_RENDER_ENCODER_ID = 'qtrle_alpha';
 
 function getRenderEncoderById(id) {
-  return encoderDefinitions.find((encoder) => encoder.id === id) ?? encoderDefinitions[0];
+  return encoderDefinitions.find((encoder) => encoder.id === id)
+    ?? encoderDefinitions.find((encoder) => encoder.id === DEFAULT_RENDER_ENCODER_ID);
 }
 
 function replaceOutputExtension(outputPath, extension) {

@@ -9,86 +9,92 @@
     box-sizing: border-box;
   }
 
-  html, body, #root {
+  html,
+  body,
+  #root {
     width: 100%;
     height: 100%;
     overflow: hidden;
-    background: #0b0b0d;
+    background: #0a0a0c;
     color: #e4e4e7;
     font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
     font-size: 13px;
     -webkit-font-smoothing: antialiased;
   }
 
-  /* Custom scrollbar */
-  ::-webkit-scrollbar { width: 4px; height: 4px; }
-  ::-webkit-scrollbar-track { background: transparent; }
-  ::-webkit-scrollbar-thumb { background: #3f3f46; border-radius: 2px; }
-  ::-webkit-scrollbar-thumb:hover { background: #52525b; }
-
-  /* Range input styling */
-  input[type="range"] {
-    -webkit-appearance: none;
-    appearance: none;
-    height: 4px;
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
     background: #3f3f46;
-    border-radius: 2px;
-    outline: none;
-    cursor: pointer;
+    border-radius: 3px;
   }
-  input[type="range"]::-webkit-slider-thumb {
-    -webkit-appearance: none;
-    appearance: none;
-    width: 14px;
-    height: 14px;
-    border-radius: 50%;
-    background: #60a5fa;
-    cursor: pointer;
-    border: none;
-    box-shadow: 0 0 0 2px rgba(96, 165, 250, 0.3);
+  ::-webkit-scrollbar-thumb:hover {
+    background: #52525b;
   }
 
-  /* Select styling */
   select {
     -webkit-appearance: none;
     appearance: none;
     background-image: url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' fill='none' viewBox='0 0 20 20'%3e%3cpath stroke='%23a1a1aa' stroke-linecap='round' stroke-linejoin='round' stroke-width='1.5' d='M6 8l4 4 4-4'/%3e%3c/svg%3e");
-    background-position: right 4px center;
+    background-position: right 6px center;
     background-repeat: no-repeat;
-    background-size: 16px;
+    background-size: 14px;
     padding-right: 24px;
+  }
+
+  input[type="number"]::-webkit-inner-spin-button,
+  input[type="number"]::-webkit-outer-spin-button {
+    -webkit-appearance: none;
   }
 }
 
 @layer components {
-  .section-title {
-    @apply text-[10px] font-semibold uppercase tracking-[0.08em] text-zinc-500 mb-3;
+  .input {
+    @apply h-7 rounded-md border border-white/[0.08] bg-white/[0.04] px-2 text-[11px] text-zinc-100
+      placeholder:text-zinc-600 transition-colors duration-150
+      focus:border-sky-500/60 focus:outline-none focus:ring-1 focus:ring-sky-500/30;
   }
-  .input-field {
-    @apply w-full h-8 px-2.5 text-xs bg-zinc-900 border border-zinc-700 rounded-md text-zinc-100
-           placeholder:text-zinc-500 focus:outline-none focus:ring-1 focus:ring-blue-500 focus:border-blue-500
-           transition-all duration-150;
-  }
+
   .btn-primary {
-    @apply h-8 px-4 text-xs font-medium bg-blue-600 text-white rounded-md
-           hover:bg-blue-500 active:bg-blue-700 disabled:opacity-40 disabled:cursor-not-allowed
-           transition-all duration-150 cursor-pointer;
+    @apply h-8 cursor-pointer rounded-md bg-sky-600 px-4 text-xs font-medium text-white
+      transition-colors duration-150 hover:bg-sky-500 active:bg-sky-700
+      disabled:cursor-not-allowed disabled:opacity-40;
   }
+
   .btn-secondary {
-    @apply h-8 px-4 text-xs font-medium bg-zinc-800 text-zinc-300 border border-zinc-700 rounded-md
-           hover:bg-zinc-700 hover:text-zinc-100 active:bg-zinc-600
-           transition-all duration-150 cursor-pointer;
+    @apply h-7 cursor-pointer rounded-md border border-white/[0.1] bg-white/[0.05] px-2.5 text-[11px]
+      font-medium text-zinc-300 transition-colors duration-150
+      hover:bg-white/[0.1] hover:text-zinc-100 active:bg-white/[0.14];
   }
+
   .btn-danger {
-    @apply h-8 px-4 text-xs font-medium bg-zinc-800 text-red-400 border border-red-500/30 rounded-md
-           hover:bg-red-500/10 hover:text-red-300
-           transition-all duration-150 cursor-pointer;
+    @apply h-8 cursor-pointer rounded-md border border-red-500/30 bg-red-500/10 px-4 text-xs
+      font-medium text-red-300 transition-colors duration-150
+      hover:bg-red-500/20 hover:text-red-200;
+  }
+
+  /* 预览舞台：深色微点阵背景，凸显白色歌词与视频边界 */
+  .preview-stage {
+    background-color: #08080a;
+    background-image: radial-gradient(rgba(255, 255, 255, 0.035) 1px, transparent 1px);
+    background-size: 22px 22px;
   }
 }
 
-/* Draggable region for frameless window */
-.titlebar-drag { -webkit-app-region: drag; }
-.titlebar-no-drag { -webkit-app-region: no-drag; }
+/* 无边框窗口拖拽区 */
+.titlebar-drag {
+  -webkit-app-region: drag;
+}
+.titlebar-no-drag {
+  -webkit-app-region: no-drag;
+}
 
-/* webview transparency */
-webview { background: transparent !important; }
+/* webview 透明底 */
+webview {
+  background: transparent !important;
+}

@@ -2,6 +2,8 @@ export const IPC = {
   SERVER_START: 'server:start',
   SERVER_STOP: 'server:stop',
   SERVER_STATUS: 'server:status',
+  SYSTEM_INFO: 'system:info',
+  SHELL_REVEAL: 'shell:showItemInFolder',
   DIALOG_OPEN: 'dialog:open',
   DIALOG_SAVE: 'dialog:save',
   RENDER_START: 'render:start',
@@ -19,3 +21,9 @@ export const IPC_EVENTS = {
   RENDER_ERROR: 'render:error',
   SERVER_EVENT: 'server:event',
 } as const;
+
+export const invoke = (channel: string, ...args: any[]) =>
+  window.electronAPI.invoke(channel, ...args);
+
+export const on = (channel: string, callback: (...args: any[]) => void) =>
+  window.electronAPI.on(channel, callback);
